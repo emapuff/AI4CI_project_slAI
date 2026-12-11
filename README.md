@@ -8,7 +8,13 @@ ML models to assess risk, and executes binding decisions (`ALLOW` / `CHALLENGE_O
 
 > **Course project -- AI4CI.**
 
-📄 **Full project proposal:** [docs/Project AI4CI slAI team.pdf](docs/Project%20AI4CI%20slAI%20team.pdf)
+## Project documents
+
+- [Full project proposal](docs/Project_AI4CI_slAI_team%20-%20updated.docx)
+- [System design overview](docs/System%20design%20overview.pdf)
+- [Architecture diagram](docs/fraud_detection_pipeline.drawio)
+- [Data sources](docs/Data%20Sources%20-%20updated.docx)
+- [Weekly timeline](docs/timetable%20-%20updated.docx)
 
 ---
 
