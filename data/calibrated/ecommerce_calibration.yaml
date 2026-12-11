@@ -1,0 +1,26 @@
+source_file: ecommerce_fraud_detection.csv
+total_rows: 15000
+fraud_column: Fraud_Flag
+historical_fraud_rate: 0.2492
+recommended_simulation_target_fraud_rate_range:
+- 0.001
+- 0.002
+signals:
+  shipping_billing_mismatch:
+    column: Shipping_Billing_Mismatch
+    non_null_rate: 1.0
+    overall_rate: 0.10826666666666666
+    normal_rate: 0.08462084887231397
+    fraud_rate: 0.17950775815944356
+    fraud_to_normal_lift: 2.121318334094075
+  new_device_before_purchase:
+    column: New_Device
+    non_null_rate: 1.0
+    overall_rate: 0.21866666666666668
+    normal_rate: 0.19392647842301544
+    fraud_rate: 0.29320492241840557
+    fraud_to_normal_lift: 1.5119385697234815
+unmatched_signals:
+- ip_country_mismatch
+- vpn_proxy_gap_fill
+- login_anomaly
