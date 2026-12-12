@@ -1,10 +1,6 @@
 # Credit Card Pickpocket Trap Detector
 
-An end-to-end, AI-enabled **simulated banking environment** that intercepts fraudulent
-credit-card transactions in real time. An autonomous LLM-based agent acts as the lead
-fraud investigator: it correlates two asynchronous data streams, orchestrates downstream
-ML models to assess risk, and executes binding decisions (`ALLOW` / `CHALLENGE_OTP` /
-`FREEZE_CARD`) that feed back into and alter the simulation -- closing the loop.
+This project proposes an end-to-end, AI-enabled simulated banking environment designed to intercept fraudulent transactions in real-time. The system ingests two distinct data streams: a high-frequency stream of global financial transactions, and a low-frequency, asynchronous stream of customer behavioral context (e.g., GPS telemetry, device changes). An XGBoost classifier screens every transaction and routes it by risk score; an LLM agent investigates only the uncertain medium-score cases using the user’s history and context, and a timed user confirmation alert acts as the final safeguard. Together they make binding decisions that directly alter the simulated environment. 
 
 > **Course project -- AI4CI.**
 
@@ -32,6 +28,6 @@ ML models to assess risk, and executes binding decisions (`ALLOW` / `CHALLENGE_O
 
 Modern card fraud is distributed, high-speed and adaptive: once a card is compromised,
 attackers fire rapid, geographically spread transactions before traditional systems react.
-We build a **closed-loop** simulator where an agent's freeze decision actually stops the
+We build a **closed-loop** simulator where an agent's cancel decision actually stops the
 simulated attacker -- so we can measure not just detection accuracy but the real cost of
 each decision (missed fraud, customer friction, support-queue load).
