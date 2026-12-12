@@ -1,0 +1,54 @@
+engine:
+  seed: 42
+  start_time: "2026-12-14T00:00:00Z"
+  duration_hours: 24
+  step_seconds: 1
+  mode: fast              # fast | realtime
+  n_cardholders: 10000    # development size; scale up for ~1,000-3,000 txn/s target
+  alert_timeout_seconds: 300
+  output:
+    dir: out
+    sink: jsonl           # jsonl (local/tests)
+  calibration:
+    cis: data/calibrated/ieee_cis_calibration.yaml
+    ecommerce: data/calibrated/umair_calibration.yaml
+
+cardholders:
+  mean_txns_per_day: 2.5
+  multi_card_prob: 0.25
+  debit_share: 0.65
+
+transactions:
+  rate_multiplier: 1.0
+  late_fraction: 0.02
+  max_delay_seconds: 15.0
+
+fraud_scenarios:
+  fraud_rate: 0.001
+  mix:
+    card_testing: 0.4
+    cash_out: 0.3
+    account_takeover: 0.3
+  card_testing:
+    enabled: true
+  cash_out:
+    enabled: true
+  account_takeover:
+    enabled: true
+
+context_stream:
+  events_per_txn: [0.05, 0.2]
+  signal_rates:
+    vpn_proxy:
+      legit: 0.078
+      fraud: 0.162
+    new_device:
+      legit: 0.194
+      fraud: 0.293
+    login_anomaly:
+      legit: 0.299
+      fraud: 0.504
+  lateness:
+    late_fraction: 0.05
+    max_delay_seconds: 600
+    very_late_fraction: 0.002

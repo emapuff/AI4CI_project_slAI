@@ -1,0 +1,4 @@
+{"event_id": "txn_feaac997", "card_id": "card_000072", "is_fraud": false, "scenario": null, "attack_id": null}
+{"event_id": "txn_6780466e", "card_id": "card_000001", "is_fraud": true, "scenario": "card_testing", "attack_id": "atk_demo_001"}
+{"event_id": "txn_bdc5621b", "card_id": "card_000007", "is_fraud": false, "scenario": null, "attack_id": null}
+{"event_id": "txn_8c283d4e", "card_id": "card_000055", "is_fraud": false, "scenario": null, "attack_id": null}
