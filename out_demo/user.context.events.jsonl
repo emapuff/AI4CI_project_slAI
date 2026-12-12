@@ -1,3 +1,0 @@
-{"stream": "user.context.events", "event_id": "ctx_txn_feaac997", "event_time": "2026-12-14T00:00:01.000Z", "user_id": "user_000056", "card_id": "card_000072", "vpn_proxy": false, "new_device": false, "login_anomaly": false}
-{"stream": "user.context.events", "event_id": "ctx_txn_6780466e", "event_time": "2026-12-14T00:00:02.000Z", "user_id": "user_000001", "card_id": "card_000001", "vpn_proxy": false, "new_device": false, "login_anomaly": false}
-{"stream": "user.context.events", "event_id": "ctx_txn_8c283d4e", "event_time": "2026-12-14T00:00:07.000Z", "user_id": "user_000044", "card_id": "card_000055", "vpn_proxy": false, "new_device": false, "login_anomaly": false}

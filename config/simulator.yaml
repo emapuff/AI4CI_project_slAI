@@ -10,8 +10,8 @@ engine:
     dir: out
     sink: jsonl           # jsonl (local/tests)
   calibration:
-    cis: data/calibrated/ieee_cis_calibration.yaml
-    ecommerce: data/calibrated/umair_calibration.yaml
+    cis: data/calibrated/cis_calibration.yaml
+    ecommerce: data/calibrated/ecommerce_calibration.yaml
 
 cardholders:
   mean_txns_per_day: 2.5

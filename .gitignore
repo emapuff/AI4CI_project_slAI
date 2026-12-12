@@ -1,2 +1,9 @@
 data/raw_cis_dataset
 data/raw_ecommerce_dataset
+
+# Python bytecode and simulator output (generated, not source)
+__pycache__/
+*.pyc
+out/
+out_demo/
+out_*/
