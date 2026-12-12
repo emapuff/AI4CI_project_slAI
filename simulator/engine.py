@@ -29,10 +29,18 @@ GeneratorFn = Callable[..., list[dict[str, Any]]]
 
 @dataclass
 class ScenarioHandler:
-    """Optional hook interface implemented by fraud scenario modules."""
+    """Optional hook interface implemented by fraud scenario modules.
+
+    If ``wants_step_transactions`` is True, ``generate`` is called with one
+    extra positional argument: the normal transactions produced in this step
+    (same order as the context stream). A scenario can use it to keep the
+    fraud share close to ``fraud_rate``. Default False keeps the 5-argument
+    signature unchanged.
+    """
 
     generate: GeneratorFn
     on_blocked: Callable[[str, datetime], None] | None = None
+    wants_step_transactions: bool = False
 
 
 @dataclass
@@ -165,6 +173,10 @@ class SimulationEngine:
             rec = dict(raw_rec)
             truth_payload = rec.pop("_truth", None)
             delay_sec = float(rec.pop("_delay_seconds", 0.0) or 0.0)
+            # Any other "_" field is internal to a step (interface section 6)
+            # and must never reach an output stream.
+            for key in [k for k in rec if k.startswith("_")]:
+                del rec[key]
 
             event_id = str(rec.get("event_id", ""))
             card_id = str(rec.get("card_id", ""))
@@ -249,19 +261,23 @@ class SimulationEngine:
 
         # 2. Fraud scenarios -> transactions + scenario context events
         fraud_cfg = self.config.get("fraud_scenarios") or {}
+        normal_step_transactions = list(step_transactions)
         for name, handler in self.scenarios.items():
             scen_cfg = dict(fraud_cfg.get(name) or {})
             scen_cfg.setdefault("fraud_rate", fraud_cfg.get("fraud_rate", 0.001))
             scen_cfg.setdefault("mix", fraud_cfg.get("mix") or {})
             scen_cfg.setdefault("step_seconds", step_seconds)
 
-            scen_raw = handler.generate(
+            scen_args = [
                 self._child_rngs[name],
                 now,
                 self.cardholders,
                 self.cards,
                 scen_cfg,
-            )
+            ]
+            if handler.wants_step_transactions:
+                scen_args.append(normal_step_transactions)
+            scen_raw = handler.generate(*scen_args)
             for r in scen_raw:
                 if r.get("stream") == "transactions.raw":
                     step_transactions.append(dict(r))

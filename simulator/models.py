@@ -20,6 +20,12 @@ class Cardholder:
     usual_ip_country: str
     profile: dict[str, Any] = field(default_factory=dict)
     card_ids: list[str] = field(default_factory=list)
+    # Mutable session/account state. Account takeover (T03) changes these
+    # while an attack runs and restores the previous values when it ends.
+    # None means "use the usual value" (usual_device_hash / usual_ip_country).
+    current_device_hash: str | None = None
+    current_ip_country: str | None = None
+    shipping_address: str | None = None
 
 
 @dataclass
