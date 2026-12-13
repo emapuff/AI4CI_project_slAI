@@ -1,6 +1,6 @@
 {
-  "as_of": "2027-01-29T00:00:00.000Z",
-  "maturity_days": 45.0,
+  "as_of": "2027-01-14T00:00:00.000Z",
+  "maturity_days": 30.0,
   "feature_version": "2",
   "features": [
     "amount",
@@ -27,7 +27,7 @@
     "seconds_since_last_context",
     "seconds_since_new_device"
   ],
-  "input": "C:\\AI4CI_project_slAI\\out_week3_24h",
+  "input": "out_week3_24h",
   "rows_total": 29145,
   "rows_trainable": 29145,
   "labels": {
@@ -38,6 +38,6 @@
     "matured": 28397,
     "fraud_report": 748
   },
-  "training_file": "C:\\AI4CI_project_slAI\\out_week3_24h\\training.csv",
-  "snapshot_file": "C:\\AI4CI_project_slAI\\out_week3_24h\\training.snapshot.csv"
+  "training_file": "out_week3_24h\\training.csv",
+  "snapshot_file": "out_week3_24h\\training.snapshot.csv"
 }

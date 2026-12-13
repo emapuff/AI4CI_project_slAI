@@ -54,15 +54,15 @@
   },
   "score_meaning": "calibrated probability of fraud at target_fraud_rate, x 100",
   "platt": [
-    1.1582813651616588,
-    -4.880074965030556
+    2.954358834992277,
+    -5.60619487866011
   ],
-  "best_iteration": 63,
+  "best_iteration": 19,
   "risk_bands": {
-    "medium": 0.34,
-    "high": 5.91
+    "medium": 0.58,
+    "high": 6.04
   },
-  "baseline_threshold": 5.91,
+  "baseline_threshold": 6.04,
   "target_fraud_rate": 0.001,
   "costs": {
     "alert_eur": 1.0,
@@ -71,7 +71,7 @@
   },
   "data": {
     "table": "out_week3_24h/training.csv",
-    "sha256": "852e15e6eaf6ca08803f8a77a8c8e28343e170a7683c2aedb45e7a1b3080bdf2",
+    "sha256": "3215bc6b2540caf8ed677c00729d064f53646c671e519f02021b5b471b10f88f",
     "rows": {
       "train": 17487,
       "validation": 4371,
@@ -111,26 +111,26 @@
     "rounds": 400,
     "early_stopping_rounds": 40,
     "xgboost_version": "3.2.0",
-    "git_commit": "ee0f909a5359d5bfb8314533fbcfea796e3f41c8"
+    "git_commit": "e020180402a28748100bdeed8b5d35fe7eecec59"
   },
   "metrics": {
-    "test_pr_auc_simulated_rate": 0.8598,
-    "test_pr_auc_at_target_rate": 0.4806,
-    "test_recall_at_fpr": 0.6377,
-    "test_threshold_at_fpr": 0.2,
+    "test_pr_auc_simulated_rate": 0.9074,
+    "test_pr_auc_at_target_rate": 0.3691,
+    "test_recall_at_fpr": 1.0,
+    "test_threshold_at_fpr": 0.1,
     "fpr_for_recall": 0.01,
     "test_rows_per_band": {
-      "low": 4267,
-      "medium": 25,
-      "high": 80
+      "low": 4261,
+      "medium": 24,
+      "high": 87
     },
     "baseline_test": {
-      "threshold": 5.91,
-      "cost_per_1000_txn_eur": 52.29,
+      "threshold": 6.04,
+      "cost_per_1000_txn_eur": 30.61,
       "cost_per_1000_txn_allow_all_eur": 170.59,
-      "fraud_caught": 0.5362318840579711,
-      "fraud_eur_caught_share": 0.7256461241049329,
-      "alerts_per_1000_legit": 1.42
+      "fraud_caught": 0.5507246376811594,
+      "fraud_eur_caught_share": 0.8770164895824527,
+      "alerts_per_1000_legit": 2.6
     },
     "test_by_scenario": {
       "account_takeover": {
@@ -150,9 +150,9 @@
       "cash_out": {
         "attacks": 5,
         "transactions": 15,
-        "txn_alerted": 0.733,
+        "txn_alerted": 0.867,
         "attacks_with_an_alert": 1.0,
-        "attacks_first_txn_alerted": 0.2
+        "attacks_first_txn_alerted": 0.6
       }
     }
   },

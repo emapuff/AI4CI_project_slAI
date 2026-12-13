@@ -53,6 +53,19 @@ def test_split_is_chronological():
     assert (len(tr), len(va), len(te)) == (42, 9, 9)
 
 
+def test_split_orders_ties_by_arrival_sequence():
+    # same second, event_ids in the opposite order of arrival
+    rows = [{"event_id": "z", "score_time": "t1", "ingest_seq": "1"},
+            {"event_id": "m", "score_time": "t1", "ingest_seq": "2"},
+            {"event_id": "a", "score_time": "t1", "ingest_seq": "3"},
+            {"event_id": "q", "score_time": "t0", "ingest_seq": "0"}]
+    (first, second) = chronological_split(list(reversed(rows)), (0.5, 0.5))
+    assert [r["event_id"] for r in first + second] == ["q", "z", "m", "a"]
+    # no ingest_seq (table from elsewhere): file order is kept inside a tie
+    plain = [{"event_id": e, "score_time": "t1"} for e in ("z", "m", "a")]
+    assert [r["event_id"] for r in sum(chronological_split(plain, (0.5, 0.5)), [])] == ["z", "m", "a"]
+
+
 def test_baseline_costs_and_threshold():
     y, amount = np.array([0, 1]), np.array([50.0, 200.0])
     costs = {"alert_eur": 1.0, "wrong_cancel_eur": 20.0, "legit_miss_alert_prob": 0.5}

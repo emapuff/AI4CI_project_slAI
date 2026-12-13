@@ -64,9 +64,19 @@ def labels(rows: list[dict[str, Any]]) -> np.ndarray:
     return np.array([int(float(r["is_fraud"])) for r in rows])
 
 
+def _arrival_key(r: dict[str, Any]) -> tuple[str, int]:
+    seq = r.get("ingest_seq")
+    return (r["score_time"], int(float(seq)) if seq not in (None, "", "None") else 0)  # stable sort keeps file order
+
+
 def chronological_split(rows: list[dict[str, Any]], fractions: tuple[float, ...]) -> tuple[list, ...]:
-    """Consecutive time periods, oldest first (e.g. train / validation / calibration / test)."""
-    rows = sorted(rows, key=lambda r: (r["score_time"], r["event_id"]))
+    """Consecutive time periods, oldest first (e.g. train / validation / calibration / test).
+
+    Order = arrival order: ``score_time`` (arrival time), then ``ingest_seq``
+    for payments arriving in the same instant. A table without ``ingest_seq``
+    keeps its file order inside a tie (the ETL writes rows in arrival order).
+    """
+    rows = sorted(rows, key=_arrival_key)
     n, parts, start, acc = len(rows), [], 0, 0.0
     for i, f in enumerate(fractions):
         acc += f
