@@ -40,7 +40,7 @@ _LABELS_SPAWN_KEY = (1000,)
 
 DEFAULTS: dict[str, Any] = {
     "fraud_report_prob": 0.85,
-    "report_delay_hours": {"median": 72.0, "sigma": 1.0, "min": 1.0, "max": 1080.0},
+    "report_delay_hours": {"median": 72.0, "sigma": 1.0, "min": 1.0, "max": 720.0},
 }
 
 

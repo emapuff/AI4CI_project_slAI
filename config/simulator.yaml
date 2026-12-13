@@ -62,7 +62,7 @@ labels:
     median: 72
     sigma: 1.0
     min: 1
-    max: 1080                 # 45 days
+    max: 720                  # 30 days
 
 etl:
-  label_maturity_days: 45     # no fraud report after this -> legit; keep >= report_delay_hours.max
+  label_maturity_days: 30     # no fraud report after this -> legit; keep >= report_delay_hours.max

@@ -104,7 +104,7 @@ A label says what a transaction turned out to be, and when that became known.
 
 | `label_source` | `label` | Who produces it | File | When |
 |---|---|---|---|---|
-| `fraud_report` | `fraud` | `simulator/labels.py` (Anca, this branch) | `labels.fraud_report.jsonl` | 1 hour to 45 days later (median 3 days). One report covers a whole attack. 85% of attacks are reported. |
+| `fraud_report` | `fraud` | `simulator/labels.py` (Anca, this branch) | `labels.fraud_report.jsonl` | 1 hour to 30 days later (median 3 days). One report covers a whole attack. 85% of attacks are reported. |
 | `alert_reply` | `legit` (user confirmed) or `fraud` ("not me") | **Clementina, Week 4** (simulated user) | e.g. `labels.alerts.jsonl` | Minutes after `ALERT_USER` |
 | `alert_timeout` | `uncertain` | **Clementina, Week 4** | same | When the alert timer runs out |
 
@@ -118,8 +118,8 @@ How the ETL turns labels into a training label, using only labels with `label_ti
    undo it.
 2. else **legit** if the user confirmed an alert.
 3. else **uncertain** if the alert timed out (team doc: a timeout is not proof of fraud).
-4. else **legit (matured)** if the payment is older than 45 days (`etl.label_maturity_days`) with
-   no report. 45 days is the longest report delay, so a reported fraud is never first exported as
+4. else **legit (matured)** if the payment is older than 30 days (`etl.label_maturity_days`) with
+   no report. 30 days is the longest report delay, so a reported fraud is never first exported as
    legitimate; a test checks this.
 5. else **pending**: the answer is not known yet.
 
@@ -368,7 +368,7 @@ python -m simulator.labels --input out
 python -m etl.pipeline --input out --as-of 2027-02-15T00:00:00Z --output out/training.csv
 ```
 
-`--as-of` is "build the table as it would have been on that date". Use the end of the run plus 45
+`--as-of` is "build the table as it would have been on that date". Use the end of the run plus 30
 days to have every report in; use an earlier date to see which labels are still `pending`.
 The pipeline writes three files:
 
@@ -411,5 +411,5 @@ legitimate ones, and a login anomaly for 51% against 4%.
 4. **Team / Ema:** raw Parquet as in the timetable, PostgreSQL as in the updated team doc, or
    both? The ETL reads either, but the timetable and team doc should say the same thing.
 5. **Ema:** do the field rules, DLQ format and tables in section 6 work for you?
-6. **Team:** is a 45-day maturity window right? A shorter one gives labels sooner, but then the
+6. **Team:** is a 30-day maturity window right? A shorter one gives labels sooner, but then the
    report delay in `labels:` must be shortened too, or reported fraud is first labelled legitimate.

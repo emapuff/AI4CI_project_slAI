@@ -33,8 +33,8 @@ from etl.loader import dedupe, load_table, write_table
 from simulator.clock import format_utc_iso_ms, parse_utc_iso
 
 # Must be >= the longest fraud-report delay (config labels.report_delay_hours.max
-# = 1080 h = 45 days), otherwise a reported fraud is first exported as legit.
-DEFAULT_MATURITY_DAYS = 45.0
+# = 720 h = 30 days), otherwise a reported fraud is first exported as legit.
+DEFAULT_MATURITY_DAYS = 30.0
 
 
 def build_features(
