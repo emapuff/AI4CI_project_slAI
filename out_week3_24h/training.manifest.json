@@ -1,0 +1,43 @@
+{
+  "as_of": "2027-01-14T00:00:00.000Z",
+  "maturity_days": 30.0,
+  "feature_version": "2",
+  "features": [
+    "amount",
+    "hour_of_day",
+    "channel",
+    "merchant_category",
+    "ip_country_mismatch",
+    "shipping_country_mismatch",
+    "txn_count_10m",
+    "txn_count_1h",
+    "txn_count_24h",
+    "amount_sum_1h",
+    "amount_sum_24h",
+    "distinct_merchants_1h",
+    "seconds_since_last_txn",
+    "card_amount_mean",
+    "amount_to_card_mean",
+    "device_new_for_card",
+    "ctx_observed_1h",
+    "ctx_vpn_proxy_1h",
+    "ctx_new_device_1h",
+    "ctx_login_anomaly_1h",
+    "ctx_events_24h",
+    "seconds_since_last_context",
+    "seconds_since_new_device"
+  ],
+  "input": "out_week3_24h",
+  "rows_total": 29145,
+  "rows_trainable": 29145,
+  "labels": {
+    "legit": 28397,
+    "fraud": 748
+  },
+  "label_sources": {
+    "matured": 28397,
+    "fraud_report": 748
+  },
+  "training_file": "out_week3_24h/training.csv",
+  "snapshot_file": "out_week3_24h/training.snapshot.csv"
+}

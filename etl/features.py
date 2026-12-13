@@ -227,7 +227,10 @@ class FeatureBuilder:
             "card_id": record["card_id"],
             "user_id": record.get("user_id"),
             "event_time": record["event_time"],
+            # a payment is scored the moment it arrives, so score_time is its
+            # arrival time; ingest_seq orders payments arriving in the same instant
             "score_time": record["ingest_time"],
+            "ingest_seq": record.get("ingest_seq"),
         }
         row.update(self.features_for(record, _ts(record["ingest_time"])))
         self.add_transaction(record)
