@@ -66,3 +66,19 @@ labels:
 
 etl:
   label_maturity_days: 30     # no fraud report after this -> legit; keep >= report_delay_hours.max
+  
+
+# Week 3: risk model (ml/train.py) and ML-Threshold-Only baseline (ml/baseline.py).
+model:
+  target_fraud_rate: 0.001    # metrics and costs re-weighted to the real rate
+  split: [0.70, 0.15, 0.15]   # train / validation / test, by score_time
+  fpr_for_recall: 0.01
+  risk_bands:                 # 0-100 score -> routing tier (Ema, T16)
+    medium: 30
+    high: 70
+
+costs:                        # proposal, to agree with the team
+  alert_eur: 1.0              # friction of one confirmation alert
+  wrong_cancel_eur: 25.0      # legit payment cancelled after a missed alert
+  legit_miss_alert_prob: 0.10 # share of real users who miss an alert
+  # missed fraud costs the transaction amount

@@ -1,0 +1,75 @@
+"""ETL training table -> numeric matrix, and the chronological split.
+
+Unknown values (None / empty) become NaN, which XGBoost treats as "missing"
+and routes on its own -- missing context is not turned into a risk signal.
+"""
+
+from __future__ import annotations
+
+import csv
+import json
+from pathlib import Path
+from typing import Any
+
+import numpy as np
+
+from etl.features import FEATURE_NAMES
+
+CATEGORICAL = ("channel", "merchant_category")
+NUMERIC = [f for f in FEATURE_NAMES if f not in CATEGORICAL]
+
+
+def load_rows(path: str | Path) -> list[dict[str, Any]]:
+    p = Path(path)
+    if p.suffix == ".jsonl":
+        return [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
+    with p.open(encoding="utf-8", newline="") as f:
+        return list(csv.DictReader(f))
+
+
+def _num(v: Any) -> float:
+    if v is None or v == "" or v == "None":
+        return np.nan
+    if isinstance(v, bool) or v in ("True", "False"):
+        return 1.0 if v in (True, "True") else 0.0
+    return float(v)
+
+
+def categories(rows: list[dict[str, Any]]) -> dict[str, list[str]]:
+    """Category values seen in training; others become all-zero (unknown)."""
+    return {c: sorted({str(r[c]) for r in rows if r.get(c) not in (None, "")}) for c in CATEGORICAL}
+
+
+def column_names(cats: dict[str, list[str]]) -> list[str]:
+    return NUMERIC + [f"{c}={v}" for c in CATEGORICAL for v in cats[c]]
+
+
+def to_matrix(rows: list[dict[str, Any]], cats: dict[str, list[str]]) -> np.ndarray:
+    cols = column_names(cats)
+    index = {name: i for i, name in enumerate(cols)}
+    X = np.full((len(rows), len(cols)), np.nan)
+    for i, r in enumerate(rows):
+        for j, f in enumerate(NUMERIC):
+            X[i, j] = _num(r.get(f))
+        for c in CATEGORICAL:
+            for v in cats[c]:
+                X[i, index[f"{c}={v}"]] = 0.0
+            key = f"{c}={r.get(c)}"
+            if key in index:
+                X[i, index[key]] = 1.0
+    return X
+
+
+def labels(rows: list[dict[str, Any]]) -> np.ndarray:
+    return np.array([int(float(r["is_fraud"])) for r in rows])
+
+
+def chronological_split(
+    rows: list[dict[str, Any]], fractions: tuple[float, float, float]
+) -> tuple[list, list, list]:
+    """Train on the oldest rows, choose thresholds on the next, test on the newest."""
+    rows = sorted(rows, key=lambda r: (r["score_time"], r["event_id"]))
+    n = len(rows)
+    a = int(n * fractions[0])
+    b = int(n * (fractions[0] + fractions[1]))
+    return rows[:a], rows[a:b], rows[b:]
