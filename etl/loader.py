@@ -117,7 +117,7 @@ def write_table(rows: list[dict[str, Any]], path: str | Path) -> Path:
     elif p.suffix == ".csv":
         cols = list(rows[0]) if rows else []
         with p.open("w", encoding="utf-8", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=cols)
+            w = csv.DictWriter(f, fieldnames=cols, lineterminator="\n")  # same bytes on every OS, so the table hash is portable
             w.writeheader()
             w.writerows(rows)
     elif p.suffix == ".parquet":

@@ -38,6 +38,6 @@
     "matured": 28397,
     "fraud_report": 748
   },
-  "training_file": "out_week3_24h\\training.csv",
-  "snapshot_file": "out_week3_24h\\training.snapshot.csv"
+  "training_file": "out_week3_24h/training.csv",
+  "snapshot_file": "out_week3_24h/training.snapshot.csv"
 }

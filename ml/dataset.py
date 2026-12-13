@@ -8,12 +8,14 @@ from __future__ import annotations
 
 import csv
 import json
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from etl.features import FEATURE_NAMES
+from simulator.clock import parse_utc_iso
 
 CATEGORICAL = ("channel", "merchant_category")
 NUMERIC = [f for f in FEATURE_NAMES if f not in CATEGORICAL]
@@ -64,9 +66,10 @@ def labels(rows: list[dict[str, Any]]) -> np.ndarray:
     return np.array([int(float(r["is_fraud"])) for r in rows])
 
 
-def _arrival_key(r: dict[str, Any]) -> tuple[str, int]:
+def arrival_key(r: dict[str, Any]) -> tuple[datetime, int]:
+    """Same order as ``etl.features.arrival_key``: arrival time, then ``ingest_seq`` (-1 if missing)."""
     seq = r.get("ingest_seq")
-    return (r["score_time"], int(float(seq)) if seq not in (None, "", "None") else 0)  # stable sort keeps file order
+    return (parse_utc_iso(r["score_time"]), int(float(seq)) if seq not in (None, "", "None") else -1)
 
 
 def chronological_split(rows: list[dict[str, Any]], fractions: tuple[float, ...]) -> tuple[list, ...]:
@@ -76,7 +79,7 @@ def chronological_split(rows: list[dict[str, Any]], fractions: tuple[float, ...]
     for payments arriving in the same instant. A table without ``ingest_seq``
     keeps its file order inside a tie (the ETL writes rows in arrival order).
     """
-    rows = sorted(rows, key=_arrival_key)
+    rows = sorted(rows, key=arrival_key)
     n, parts, start, acc = len(rows), [], 0, 0.0
     for i, f in enumerate(fractions):
         acc += f

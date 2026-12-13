@@ -94,8 +94,8 @@ def run(
         "rows_trainable": len(train),
         "labels": dict(Counter(r["label"] for r in table)),
         "label_sources": dict(Counter(str(r["label_source"]) for r in table)),
-        "training_file": str(out),
-        "snapshot_file": str(snapshot),
+        "training_file": Path(out).as_posix(),
+        "snapshot_file": Path(snapshot).as_posix(),
     }
     manifest = out.with_name(f"{out.stem}.manifest.json")
     manifest.write_text(json.dumps(summary, indent=2), encoding="utf-8")

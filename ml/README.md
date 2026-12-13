@@ -37,7 +37,7 @@ calibration, bands, data hash, seed, parameters, XGBoost version, git commit, me
 `test_scores.csv`. `models/CURRENT` moves to a new version only if it passes the fixed gates in
 `model.acceptance` (at least 20 test frauds, PR-AUC at 0.1% >= 0.3, recall at 1% FPR >= 0.5).
 The test split is used once, for these gates; nothing is tuned on it. `models/` and `out_*/` are
-ignored by git, so new runs stay local; only the reference model `xgb_v1` and its data
+ignored by git, so new runs stay local; only the reference model `xgb_v2` and its data
 `out_week3_24h/` are committed (with `git add -f`).
 
 **For Clementina (T14, evaluation):** run with `--truth out_week3/ground_truth.jsonl` and
@@ -53,11 +53,13 @@ training. Confidence intervals and the precision-recall curve are part of T14.
 cancelled payment 25 EUR, 10% of real users miss an alert), `model.agent_review_fpr`, and
 `model.acceptance`.
 
-## Results: model `xgb_v1` (in the repo)
+## Results: model `xgb_v2` (in the repo)
 
 Trained on a 24-hour run, 10,000 cardholders, 3% fraud, simulation seed 42, labels with the
-30-day report window. The run's data is committed in `out_week3_24h/` and the model in
-`models/xgb_v1/`, so the results can be checked without re-running the simulation (about 40
+30-day report window, XGBoost 3.4.1 and numpy 2.5.5 (pinned in `requirements.txt`: another
+XGBoost version or machine can stop at a different iteration and give a different model from
+the same data; on macOS XGBoost also needs `brew install libomp`). The run's data is committed in `out_week3_24h/` and the model in
+`models/xgb_v2/`, so the results can be checked without re-running the simulation (about 40
 minutes). The labels, ETL and training can be redone in a few minutes from the committed streams:
 
 ```
@@ -72,44 +74,48 @@ belong to an attack nobody reported). All acceptance gates passed.
 
 | Metric (test split, training seed 42) | Value |
 |---|---|
-| PR-AUC at the real 0.1% fraud rate | 0.37 |
-| PR-AUC at the simulated 3% | 0.91 |
-| Recall at 1% FPR | 1.00 |
-| Baseline (T12) cost per 1,000 payments | 31 EUR (171 EUR with no detection) |
-| Fraud money caught by the baseline | 88% |
-| Fraud payments alerted by the baseline | 55% |
-| Alerts on legitimate payments | 2.6 per 1,000 |
-| Risk bands | medium from 0.58, high (alert) from 6.04 |
+| PR-AUC at the real 0.1% fraud rate | 0.53 |
+| PR-AUC at the simulated 3% | 0.88 |
+| Recall at 1% FPR | 0.74 |
+| Baseline (T12) cost per 1,000 payments | 29 EUR (171 EUR with no detection) |
+| Fraud money caught by the baseline | 86% |
+| Fraud payments alerted by the baseline | 54% |
+| Alerts on legitimate payments | 1.4 per 1,000 |
+| Risk bands | medium from 0.40, high (alert) from 3.83 |
 
 | Attack type (seed 42) | Attacks with at least one alert | Payments alerted | First payment alerted |
 |---|---|---|---|
-| Account takeover | 4 of 4 | 88% | 75% |
-| Card testing | 7 of 7 | 50% | 57% |
-| Cash-out | 5 of 5 | 87% | 60% |
+| Account takeover | 4 of 4 | 75% | 2 of 4 |
+| Card testing | 7 of 7 | 50% | 7 of 7 |
+| Cash-out | 5 of 5 | 87% | 3 of 5 |
+
+"First payment" is the attack's first payment to arrive in the test period (arrival order,
+`ingest_seq` inside the same second).
 
 **How stable are these numbers?** The test period has only 16 attacks, so they move with the
 training seed. Five seeds (1, 7, 42, 123, 2026) on the same data gave:
 
 | Metric | Min | Median | Max |
 |---|---|---|---|
-| PR-AUC at 0.1% | 0.37 | 0.44 | 0.47 |
-| Recall at 1% FPR | 0.64 | 1.00 | 1.00 |
-| Baseline cost per 1,000 payments (EUR) | 25 | 31 | 55 |
-| Fraud payments alerted | 52% | 55% | 56% |
-| Alerts per 1,000 legitimate payments | 0.7 | 2.4 | 2.6 |
+| PR-AUC at 0.1% | 0.35 | 0.49 | 0.53 |
+| Recall at 1% FPR | 0.74 | 1.00 | 1.00 |
+| Baseline cost per 1,000 payments (EUR) | 26 | 29 | 44 |
+| Fraud payments alerted | 53% | 54% | 62% |
+| Alerts per 1,000 legitimate payments | 1.4 | 1.7 | 2.6 |
 
-Report ranges, not single values. Recall at 1% FPR jumps between 0.64 and 1.00 because that
-threshold falls inside a group of tied low scores. A longer simulation or several simulation
-seeds would narrow the ranges.
+Report ranges, not single values. A longer simulation or several simulation seeds would narrow
+the ranges.
 
 Reading the results:
 
 - Every attack in the test period gets at least one alert; once alerts lead to cancels (Week 4),
   that stops the attack.
-- The first payment of an attack is often missed (cash-out 60%, card testing 57% alerted); that is
-  where the first money is lost.
-- The score is a probability at the real fraud rate, so thresholds look small: an alert at 6
-  means a 6% chance of fraud, about 60 times the average payment.
+- The first payment of an account takeover or cash-out is often missed (2 of 4 and 3 of 5
+  alerted); that is where the first money is lost. Card testing is caught from its first payment.
+- The score is a probability at the real fraud rate, so thresholds look small: an alert at 3.83
+  means about a 3.83% chance of fraud on the calibration split, 38 times the average payment.
+  On the later test period the score underestimates fraud: weighted to the real rate, payments
+  in the high band average a score of 13.7 but are 27.7% fraud. Platt is fitted on only 67 frauds.
 - Metrics use the ETL's point-in-time labels. 4 of the 142 fraudulent test payments are labelled
   legitimate because their attack was never reported, so label noise is small in this test period
   (about 15% of attacks are unreported in the simulator, so it can be larger elsewhere).

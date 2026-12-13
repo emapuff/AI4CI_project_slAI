@@ -30,7 +30,7 @@ import xgboost as xgb
 
 from etl.features import FEATURE_VERSION
 from ml import baseline
-from ml.dataset import categories, chronological_split, column_names, labels, load_rows, to_matrix
+from ml.dataset import arrival_key, categories, chronological_split, column_names, labels, load_rows, to_matrix
 from ml.metrics import pr_auc, prevalence_weights, recall_at_fpr, threshold_at_fpr
 from simulator.profiles import load_yaml
 
@@ -70,9 +70,12 @@ def fit_platt(raw: np.ndarray, y: np.ndarray, w: np.ndarray, iters: int = 50) ->
 
 
 def to_score(raw: np.ndarray, platt: tuple[float, float]) -> np.ndarray:
-    """Risk score 0-100: calibrated probability of fraud at the real fraud rate, x 100."""
+    """Risk score 0-100: calibrated probability of fraud at the real fraud rate, x 100.
+
+    Not rounded: rounding to 0.01 ties most legit scores and moves the fixed-FPR threshold.
+    """
     a, b = platt
-    return np.round(100.0 / (1 + np.exp(-(a * _logit(raw) + b))), 2)
+    return 100.0 / (1 + np.exp(-(a * _logit(raw) + b)))
 
 
 def predict(model: xgb.Booster, d: xgb.DMatrix, best: int | None = None) -> np.ndarray:
@@ -132,9 +135,10 @@ def train(table: str | Path, store: str | Path = REPO / "models", config: dict |
     cats = categories(tr)
     X = {k: to_matrix(r, cats) for k, r in (("tr", tr), ("va", va), ("ca", ca), ("te", te))}
     y = {"tr": labels(tr), "va": labels(va), "ca": labels(ca), "te": labels(te)}
-    empty = [k for k in y if y[k].sum() == 0]
-    if empty:
-        raise ValueError(f"splits without fraud rows: {empty} ({ {k: int(v.sum()) for k, v in y.items()} }); simulate longer")
+    one_class = [k for k in y if y[k].sum() == 0 or y[k].sum() == len(y[k])]
+    if one_class:
+        counts = {k: {"fraud": int(v.sum()), "legit": int(len(v) - v.sum())} for k, v in y.items()}
+        raise ValueError(f"splits without both fraud and legit rows: {one_class} ({counts}); simulate longer")
 
     p = dict(cfg["xgboost"])
     rounds, patience = int(p.pop("n_estimators")), int(p.pop("early_stopping_rounds"))
@@ -190,7 +194,7 @@ def train(table: str | Path, store: str | Path = REPO / "models", config: dict |
         "target_fraud_rate": target,
         "costs": {**baseline.DEFAULT_COSTS, **costs},
         "data": {
-            "table": str(table),
+            "table": Path(table).as_posix(),
             "sha256": hashlib.sha256(Path(table).read_bytes()).hexdigest(),
             "rows": {k: len(v) for k, v in (("train", tr), ("validation", va), ("calibration", ca), ("test", te))},
             "fraud_rows": {k: int(y[s].sum()) for k, s in (("train", "tr"), ("validation", "va"),
@@ -210,7 +214,7 @@ def train(table: str | Path, store: str | Path = REPO / "models", config: dict |
 
     promoted = promote(store, version, failed)
     return {"version": version, "promoted": promoted, "failed_gates": failed, "risk_bands": bands,
-            "path": str(out), **metrics}
+            "path": out.as_posix(), **metrics}
 
 
 def band_of(score: float, bands: dict[str, float]) -> str:
@@ -221,14 +225,14 @@ def by_scenario(rows, scores, threshold, gt) -> dict[str, Any]:
     """Per attack type, on the true labels: transactions alerted, attacks with
     at least one alert, attacks whose first test transaction is alerted."""
     out: dict[str, Any] = {}
-    attacks: dict[tuple[str, str], list[tuple[str, float]]] = {}
+    attacks: dict[tuple[str, str], list[tuple[tuple[str, int], float]]] = {}
     for r, s in zip(rows, scores):
         t = gt.get(r["event_id"], {})
         if t.get("is_fraud"):
             attacks.setdefault((t.get("scenario") or "unknown", t.get("attack_id") or r["event_id"]), []).append(
-                (r["score_time"], float(s)))
+                (arrival_key(r), float(s)))
     for scen in sorted({k[0] for k in attacks}):
-        groups = [sorted(v) for k, v in attacks.items() if k[0] == scen]
+        groups = [sorted(v, key=lambda e: e[0]) for k, v in attacks.items() if k[0] == scen]
         txn = [s for g in groups for _, s in g]
         out[scen] = {
             "attacks": len(groups),
@@ -249,7 +253,7 @@ def _write_test_scores(path, rows, y, scores, bands, threshold, truth) -> dict[s
                 r = json.loads(line)
                 gt[r["event_id"]] = r
     with Path(path).open("w", encoding="utf-8", newline="") as f:
-        w = csv.writer(f)
+        w = csv.writer(f, lineterminator="\n")
         w.writerow(["event_id", "score_time", "amount", "is_fraud", "score", "risk_band", "decision",
                     "true_is_fraud", "scenario", "attack_id"])
         for r, yi, s in zip(rows, y, scores):

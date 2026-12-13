@@ -7,11 +7,12 @@ import numpy as np
 import pytest
 
 from etl.features import FEATURE_NAMES
+from etl.features import arrival_key as etl_arrival_key
 from ml import baseline
-from ml.dataset import categories, chronological_split, column_names, to_matrix
+from ml.dataset import arrival_key, categories, chronological_split, column_names, to_matrix
 from ml.metrics import pr_auc, prevalence_weights, recall_at_fpr
 from ml.score import Scorer
-from ml.train import acceptance, fit_platt, promote, to_score, train
+from ml.train import acceptance, by_scenario, fit_platt, promote, to_score, train
 
 
 def test_pr_auc_perfect_random_and_weighted():
@@ -55,15 +56,35 @@ def test_split_is_chronological():
 
 def test_split_orders_ties_by_arrival_sequence():
     # same second, event_ids in the opposite order of arrival
-    rows = [{"event_id": "z", "score_time": "t1", "ingest_seq": "1"},
-            {"event_id": "m", "score_time": "t1", "ingest_seq": "2"},
-            {"event_id": "a", "score_time": "t1", "ingest_seq": "3"},
-            {"event_id": "q", "score_time": "t0", "ingest_seq": "0"}]
+    t0, t1 = "2026-12-14T10:00:00.000Z", "2026-12-14T10:00:01.000Z"
+    rows = [{"event_id": "z", "score_time": t1, "ingest_seq": "1"},
+            {"event_id": "m", "score_time": t1, "ingest_seq": "2"},
+            {"event_id": "a", "score_time": t1, "ingest_seq": "3"},
+            {"event_id": "q", "score_time": t0, "ingest_seq": "0"}]
     (first, second) = chronological_split(list(reversed(rows)), (0.5, 0.5))
     assert [r["event_id"] for r in first + second] == ["q", "z", "m", "a"]
     # no ingest_seq (table from elsewhere): file order is kept inside a tie
-    plain = [{"event_id": e, "score_time": "t1"} for e in ("z", "m", "a")]
+    plain = [{"event_id": e, "score_time": t1} for e in ("z", "m", "a")]
     assert [r["event_id"] for r in sum(chronological_split(plain, (0.5, 0.5)), [])] == ["z", "m", "a"]
+    # time is compared as time, not as text: "10:00:00Z" is before "10:00:00.500Z"
+    mixed = [{"event_id": "late", "score_time": "2026-12-14T10:00:00.500Z", "ingest_seq": "6"},
+             {"event_id": "early", "score_time": "2026-12-14T10:00:00Z", "ingest_seq": "5"}]
+    assert [r["event_id"] for r in sum(chronological_split(mixed, (0.5, 0.5)), [])] == ["early", "late"]
+    assert arrival_key({"score_time": t0, "ingest_seq": "0"}) == etl_arrival_key(
+        {"ingest_time": t0, "ingest_seq": 0, "event_id": "x"})[:2]
+
+
+def test_first_payment_of_an_attack_is_the_first_to_arrive():
+    t = "2026-12-14T10:00:00.000Z"
+    # same second; event_id order and score order both disagree with arrival order
+    rows = [{"event_id": "a1", "score_time": t, "ingest_seq": "2"},
+            {"event_id": "a0", "score_time": t, "ingest_seq": "1"}]
+    gt = {"a0": {"is_fraud": True, "scenario": "card_testing", "attack_id": "atk"},
+          "a1": {"is_fraud": True, "scenario": "card_testing", "attack_id": "atk"}}
+    alerted_first = by_scenario(rows, [1.0, 9.0], 5.0, gt)["card_testing"]  # a0 arrived first, alerted
+    assert alerted_first["attacks_first_txn_alerted"] == 1.0
+    missed_first = by_scenario(rows, [9.0, 1.0], 5.0, gt)["card_testing"]
+    assert missed_first["attacks_first_txn_alerted"] == 0.0 and missed_first["attacks_with_an_alert"] == 1.0
 
 
 def test_baseline_costs_and_threshold():
@@ -109,6 +130,28 @@ def test_train_store_and_score(tmp_path):
     assert scorer.baseline_decision(s) in ("ALLOW", "ALERT_USER")
     quiet = scorer.score(dict(row, amount=20.0, txn_count_10m=0))
     assert s > quiet
+
+
+def test_scorer_rejects_a_model_with_other_columns(tmp_path):
+    table = tmp_path / "training.jsonl"
+    _synthetic_table(table, n=4000)
+    cfg = {"model": {"xgboost": {"n_estimators": 20}, "acceptance": {"min_test_fraud_rows": 5}}, "costs": {}}
+    train(table, tmp_path / "models", cfg)
+    meta_path = tmp_path / "models" / "xgb_v1" / "meta.json"
+    meta = json.loads(meta_path.read_text(encoding="utf-8"))
+    meta["columns"][0], meta["columns"][1] = meta["columns"][1], meta["columns"][0]
+    meta_path.write_text(json.dumps(meta), encoding="utf-8")
+    with pytest.raises(ValueError, match="column order"):
+        Scorer.load(tmp_path / "models", version=1)
+
+
+def test_train_refuses_a_split_without_legit_rows(tmp_path):
+    table = tmp_path / "training.jsonl"
+    _synthetic_table(table, n=400)
+    rows = [json.loads(l) for l in table.read_text(encoding="utf-8").splitlines()]
+    table.write_text("".join(json.dumps(dict(r, is_fraud=1)) + "\n" for r in rows), encoding="utf-8")
+    with pytest.raises(ValueError, match="both fraud and legit"):
+        train(table, tmp_path / "models", {"model": {}, "costs": {}})
 
 
 def test_acceptance_gates_decide_promotion(tmp_path):

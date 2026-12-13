@@ -28,7 +28,7 @@ import xgboost as xgb
 
 from etl.features import FEATURE_VERSION
 from ml import baseline
-from ml.dataset import to_matrix
+from ml.dataset import column_names, to_matrix
 from ml.train import REPO, band_of, predict, to_score
 
 
@@ -47,6 +47,8 @@ class Scorer:
         meta = json.loads((store / f"xgb_v{v}" / "meta.json").read_text(encoding="utf-8"))
         if meta["feature_version"] != FEATURE_VERSION:
             raise ValueError(f"model v{v} uses features v{meta['feature_version']}, code has v{FEATURE_VERSION}; retrain")
+        if column_names(meta["categories"]) != meta["columns"]:
+            raise ValueError(f"model v{v} was trained on other feature columns or column order than the code builds; retrain")
         model = xgb.Booster()
         model.load_model(store / f"xgb_v{v}" / "model.json")
         return cls(model, meta)
