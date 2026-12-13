@@ -1,8 +1,17 @@
 """Read and write the ETL's tables. The only file that knows about storage.
 
 Today the tables come from the simulator's JSONL files. When Ema's storage
-exists (PostgreSQL and/or Parquet, ``docs/WEEK2_CONTRACTS.md`` section 6),
-only :func:`load_table` changes; the rest of the ETL stays the same.
+exists (``docs/WEEK2_CONTRACTS.md`` section 6), only :func:`load_table`
+changes; the rest of the ETL stays the same.
+
+Supported now, per logical table ``<name>`` in a source directory:
+
+- ``<name>/``: a folder of Parquet files, partitioned or not
+  (e.g. ``transactions/date=2026-12-14/part-0.parquet``), needs pyarrow;
+- ``<name>.parquet``: one Parquet file, needs pyarrow;
+- the simulator's JSONL file(s). Labels can be split over several files
+  (``labels.fraud_report.jsonl``, later ``labels.alerts.jsonl``), so every
+  producer writes its own file and none overwrites another.
 """
 
 from __future__ import annotations
@@ -12,11 +21,11 @@ import json
 from pathlib import Path
 from typing import Any
 
-# logical table name -> simulator output file
+# logical table name -> simulator output file pattern
 JSONL_FILES = {
     "transactions": "transactions.raw.jsonl",
     "context_events": "user.context.events.jsonl",
-    "labels": "labels.jsonl",
+    "labels": "labels*.jsonl",
     "ground_truth": "ground_truth.jsonl",
 }
 
@@ -32,31 +41,48 @@ def _read_jsonl(path: Path) -> list[dict[str, Any]]:
         return [json.loads(line) for line in f if line.strip()]
 
 
-def _read_parquet(path: Path) -> list[dict[str, Any]]:
+def _pyarrow():
     try:
+        import pyarrow  # noqa: F401
+        import pyarrow.dataset as ds
         import pyarrow.parquet as pq
     except ImportError as exc:  # pragma: no cover - optional dependency
-        raise RuntimeError("Reading Parquet needs pyarrow: pip install pyarrow") from exc
-    return pq.read_table(path).to_pylist()
+        raise RuntimeError("Parquet needs pyarrow: pip install pyarrow") from exc
+    return ds, pq
+
+
+def _rows_from_arrow(table) -> list[dict[str, Any]]:
+    rows = table.to_pylist()
+    # Arrow gives datetime objects; the ETL works on the ISO strings of the streams
+    from simulator.clock import format_utc_iso_ms
+    from datetime import datetime
+
+    for r in rows:
+        for k, v in r.items():
+            if isinstance(v, datetime):
+                r[k] = format_utc_iso_ms(v)
+    return rows
 
 
 def load_table(name: str, source: str | Path) -> list[dict[str, Any]]:
-    """Load one logical table from a directory of simulator/storage output.
-
-    ``source`` is a directory. ``<name>.parquet`` is used if present, else the
-    simulator's JSONL file. A missing labels file gives an empty table.
-    """
+    """Load one logical table from a source directory. Missing labels give []."""
     src = Path(source)
-    parquet = src / f"{name}.parquet"
-    if parquet.exists():
-        rows = _read_parquet(parquet)
+    folder, single = src / name, src / f"{name}.parquet"
+    if folder.is_dir():
+        ds, _ = _pyarrow()
+        rows = _rows_from_arrow(ds.dataset(folder, format="parquet", partitioning="hive").to_table())
+        for r in rows:
+            r.pop("date", None)  # partition column, not a record field
+    elif single.exists():
+        _, pq = _pyarrow()
+        rows = _rows_from_arrow(pq.read_table(single))
     else:
-        path = src / JSONL_FILES[name]
-        if not path.exists():
+        files = sorted(src.glob(JSONL_FILES[name]))
+        if not files:
             if name == "labels":
                 return []
-            raise FileNotFoundError(path)
-        rows = _read_jsonl(path)
+            raise FileNotFoundError(src / JSONL_FILES[name])
+        rows = [r for f in files for r in _read_jsonl(f)]
     if name in NEEDS_INGEST_TIME:
         missing = sum(1 for r in rows if not r.get("ingest_time"))
         if missing:
@@ -70,10 +96,12 @@ def load_table(name: str, source: str | Path) -> list[dict[str, Any]]:
 
 def dedupe(rows: list[dict[str, Any]], key: str = "event_id") -> list[dict[str, Any]]:
     """Keep the first arrival of each id (Ema's ingestion does this too)."""
+    from etl.features import arrival_key
+
     seen: dict[str, dict[str, Any]] = {}
     for r in rows:
         k = r[key]
-        if k not in seen or r.get("ingest_time", "") < seen[k].get("ingest_time", ""):
+        if k not in seen or arrival_key(r) < arrival_key(seen[k]):
             seen[k] = r
     return list(seen.values())
 
@@ -93,11 +121,9 @@ def write_table(rows: list[dict[str, Any]], path: str | Path) -> Path:
             w.writeheader()
             w.writerows(rows)
     elif p.suffix == ".parquet":
-        try:
-            import pyarrow as pa
-            import pyarrow.parquet as pq
-        except ImportError as exc:  # pragma: no cover - optional dependency
-            raise RuntimeError("Writing Parquet needs pyarrow: pip install pyarrow") from exc
+        _, pq = _pyarrow()
+        import pyarrow as pa
+
         pq.write_table(pa.Table.from_pylist(rows), p)
     else:
         raise ValueError(f"unsupported output format: {p.suffix}")

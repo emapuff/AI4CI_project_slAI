@@ -2,9 +2,12 @@
 
     python -m etl.demo --minutes 60 --cardholders 2000
 
-Writes into ``out_week2/``: the engine's three files, ``labels.jsonl`` and
-``training.csv``. The table is built as of the end of the run plus the
-maturity window, so every fraud report that was going to arrive has arrived.
+Writes into ``out_week2/``: the engine's three files,
+``labels.fraud_report.jsonl``, ``training.csv`` (trainable rows),
+``training.snapshot.csv`` (all rows) and ``training.manifest.json``. The table
+is built as of the end of the run plus the maturity window (45 days, the
+longest report delay), so every report that will ever arrive has arrived; the
+fraud still labelled legit is the fraud that was never reported.
 """
 
 from __future__ import annotations

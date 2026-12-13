@@ -65,4 +65,4 @@ labels:
     max: 1080                 # 45 days
 
 etl:
-  label_maturity_days: 30     # no fraud report after this -> legit
+  label_maturity_days: 45     # no fraud report after this -> legit; keep >= report_delay_hours.max

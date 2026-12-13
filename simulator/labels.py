@@ -30,7 +30,9 @@ import numpy as np
 
 from simulator.clock import format_utc_iso_ms, parse_utc_iso
 
-LABELS_FILE = "labels.jsonl"
+# One file per label producer, so rerunning this never erases the Week 4
+# alert labels (the ETL reads every labels*.jsonl).
+LABELS_FILE = "labels.fraud_report.jsonl"
 
 # Distinct from the engine's child streams (spawn keys 0..n), so adding labels
 # never changes the random numbers of the simulation itself.
@@ -83,8 +85,13 @@ def generate_delayed_labels(
         members = groups[key]
         if rng.random() >= report_prob:
             continue  # this attack is never reported
+        first_seen: datetime = min(event_time[m["event_id"]] for m in members)
         last_seen: datetime = max(event_time[m["event_id"]] for m in members)
-        label_time = format_utc_iso_ms(last_seen + _report_delay(rng, cfg))
+        # the report comes after the last payment, but never later than "max"
+        # after the first one, so every payment is labelled within the window
+        max_h = float({**DEFAULTS["report_delay_hours"], **(cfg.get("report_delay_hours") or {})}["max"])
+        latest = first_seen + timedelta(hours=max_h)
+        label_time = format_utc_iso_ms(max(min(last_seen + _report_delay(rng, cfg), latest), last_seen))
         for m in sorted(members, key=lambda m: m["event_id"]):
             labels.append({
                 "label_id": "lbl_" + rng.bytes(5).hex(),
