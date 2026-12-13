@@ -67,6 +67,7 @@ class SimulationEngine:
         default_factory=list, init=False
     )
     _delay_seq: int = field(default_factory=int, init=False)
+    _ingest_seq: int = field(default_factory=int, init=False)
 
     _truth_by_event_id: dict[str, TruthRecord] = field(
         default_factory=dict, init=False
@@ -221,10 +222,35 @@ class SimulationEngine:
 
         return due
 
-    def _emit_records(self, records: list[dict[str, Any]]) -> None:
+    @staticmethod
+    def _arrival_order(records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Within one step, context events arrive before transactions.
+
+        A step's context describes the session that leads to the purchase
+        (login, device, VPN), so it reaches the system just before the
+        purchase. ``ingest_seq`` records this order.
+        """
+        ctx = [r for r in records if r.get("stream") == "user.context.events"]
+        txn = [r for r in records if r.get("stream") != "user.context.events"]
+        return ctx + txn
+
+    def _emit_records(
+        self, records: list[dict[str, Any]], now: datetime | None = None
+    ) -> None:
+        # ingest_time = simulated moment the record arrives (it is emitted);
+        # ingest_seq = its position in the arrival order (total order, like a
+        # stream offset). A late record keeps its original event_time and gets
+        # a later ingest_time. The offline ETL and the online processor use
+        # both to decide what was known at a given moment
+        # (docs/WEEK2_CONTRACTS.md section 2).
+        ingest_time = format_utc_iso_ms(ensure_utc(now)) if now else None
         for rec in records:
             stream = rec.get("stream", "transactions.raw")
             out_rec = self._serialize_record(rec)
+            if ingest_time is not None:
+                out_rec["ingest_time"] = ingest_time
+                self._ingest_seq += 1
+                out_rec["ingest_seq"] = self._ingest_seq
             if stream == "user.context.events":
                 self._context_sink.append(out_rec)
             else:
@@ -299,8 +325,8 @@ class SimulationEngine:
 
         # Flush any previously delayed records whose simulated arrival time has arrived
         due_delayed = self._flush_due_delayed_records(now)
-        emitted = due_delayed + ready_records
-        self._emit_records(emitted)
+        emitted = self._arrival_order(due_delayed + ready_records)
+        self._emit_records(emitted, now)
 
         # Advance clock to next step
         self.clock.tick()
@@ -399,4 +425,23 @@ class SimulationEngine:
         """Run the simulation until the clock reaches `end_time` and write outputs."""
         while self.clock.has_next_step():
             self.step()
+        self.drain_delayed()
         return self.write_jsonl_sinks()
+
+    def drain_delayed(self) -> int:
+        """Emit records still held back when the run ends, at their own arrival time.
+
+        Without this, events delayed past the end of the run (e.g. the
+        >24h-late context events) would never be written.
+        """
+        n = 0
+        while self._delayed_heap:
+            emit_ts = self._delayed_heap[0][0]
+            batch = []
+            while self._delayed_heap and self._delayed_heap[0][0] == emit_ts:
+                _, _, delayed = heapq.heappop(self._delayed_heap)
+                batch.append(delayed.record)
+                arrival = delayed.emit_at
+            self._emit_records(self._arrival_order(batch), arrival)
+            n += len(batch)
+        return n

@@ -11,7 +11,7 @@ REPO = Path(__file__).resolve().parents[1]
 CONTEXT_KEYS = {
     "stream", "event_id", "event_time", "card_id", "user_id", "event_type",
     "vpn_proxy", "vpn_proxy_source", "new_device", "device_first_seen",
-    "login_anomaly",
+    "login_anomaly", "ingest_time", "ingest_seq",
 }
 
 
