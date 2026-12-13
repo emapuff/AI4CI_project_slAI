@@ -221,10 +221,19 @@ class SimulationEngine:
 
         return due
 
-    def _emit_records(self, records: list[dict[str, Any]]) -> None:
+    def _emit_records(
+        self, records: list[dict[str, Any]], now: datetime | None = None
+    ) -> None:
+        # ingest_time = simulated moment the record arrives (it is emitted).
+        # A late record keeps its original event_time and gets a later
+        # ingest_time. The offline ETL and the online processor use it to
+        # decide what was known at a given moment (docs/WEEK2_CONTRACTS.md).
+        ingest_time = format_utc_iso_ms(ensure_utc(now)) if now else None
         for rec in records:
             stream = rec.get("stream", "transactions.raw")
             out_rec = self._serialize_record(rec)
+            if ingest_time is not None:
+                out_rec["ingest_time"] = ingest_time
             if stream == "user.context.events":
                 self._context_sink.append(out_rec)
             else:
@@ -300,7 +309,7 @@ class SimulationEngine:
         # Flush any previously delayed records whose simulated arrival time has arrived
         due_delayed = self._flush_due_delayed_records(now)
         emitted = due_delayed + ready_records
-        self._emit_records(emitted)
+        self._emit_records(emitted, now)
 
         # Advance clock to next step
         self.clock.tick()
