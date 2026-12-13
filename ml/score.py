@@ -2,9 +2,15 @@
 
     from ml.score import Scorer
     scorer = Scorer.load()                 # models/CURRENT
-    s = scorer.score(feature_row)          # 0-100
+    s = scorer.score(feature_row)          # 0-100: P(fraud) at the real fraud rate, x 100
     scorer.risk_band(s)                    # "low" | "medium" | "high"
     scorer.baseline_decision(s)            # "ALLOW" | "ALERT_USER"  (T12)
+
+Bands (set per model in training, stored in meta.json): ``high`` from the
+cost-optimal alert threshold, ``medium`` from the score above which the top
+1% of legitimate traffic falls (what the agent reviews). The T12 baseline
+alerts exactly the ``high`` band; ``medium`` is allowed because the baseline
+has no agent.
 
 ``feature_row`` is a row from ``etl.features.FeatureBuilder`` (online) or the
 ETL table (offline): the same features either way.
@@ -23,7 +29,7 @@ import xgboost as xgb
 from etl.features import FEATURE_VERSION
 from ml import baseline
 from ml.dataset import to_matrix
-from ml.train import REPO, to_score
+from ml.train import REPO, band_of, predict, to_score
 
 
 @dataclass
@@ -34,7 +40,10 @@ class Scorer:
     @classmethod
     def load(cls, store: str | Path = REPO / "models", version: int | None = None) -> "Scorer":
         store = Path(store)
-        v = version if version is not None else int((store / "CURRENT").read_text().strip())
+        current = store / "CURRENT"
+        if version is None and not current.exists():
+            raise FileNotFoundError(f"no accepted model in {store}: no version passed the acceptance gates yet")
+        v = version if version is not None else int(current.read_text().strip())
         meta = json.loads((store / f"xgb_v{v}" / "meta.json").read_text(encoding="utf-8"))
         if meta["feature_version"] != FEATURE_VERSION:
             raise ValueError(f"model v{v} uses features v{meta['feature_version']}, code has v{FEATURE_VERSION}; retrain")
@@ -44,15 +53,14 @@ class Scorer:
 
     def score_many(self, rows: list[dict[str, Any]]) -> np.ndarray:
         d = xgb.DMatrix(to_matrix(rows, self.meta["categories"]))
-        best = int(self.meta["best_iteration"])
-        return to_score(self.model.predict(d, iteration_range=(0, best + 1)))
+        raw = predict(self.model, d, int(self.meta["best_iteration"]))
+        return to_score(raw, tuple(self.meta["platt"]))
 
     def score(self, row: dict[str, Any]) -> float:
         return float(self.score_many([row])[0])
 
     def risk_band(self, score: float) -> str:
-        bands = self.meta["risk_bands"]
-        return "high" if score >= bands["high"] else "medium" if score >= bands["medium"] else "low"
+        return band_of(score, self.meta["risk_bands"])
 
     def baseline_decision(self, score: float) -> str:
         return baseline.decide(score, self.meta["baseline_threshold"])

@@ -1,21 +1,27 @@
 """T13: train the class-weighted XGBoost risk model and store it.
 
-    python -m ml.train --table out_week3/training.csv
+    python -m ml.train --table out_week3/training.csv [--truth out_week3/ground_truth.jsonl]
 
-1. chronological split of the ETL table: 70% train, 15% validation, 15% test
+1. chronological split of the ETL table (``model.split``):
+   train 60% | validation 15% (early stopping) | calibration 10% | test 15%
 2. XGBoost with scale_pos_weight = legit / fraud in the training split
-3. metrics on the test split: PR-AUC (also re-weighted to the real ~0.1%
-   fraud rate), recall at 1% FPR; baseline threshold chosen on validation
-4. saved as models/xgb_vN/ (model.json, meta.json, test_scores.csv);
-   models/CURRENT points to the version in use, and is moved only if the
-   new test PR-AUC is at least the current one ("passes evaluation")
+3. calibration (Platt) on the calibration split, weighted to the real fraud
+   rate: the score is the estimated probability of fraud at ~0.1%, times 100
+4. on the calibration split: the baseline / alert threshold (lowest cost) and
+   the agent band (top ``agent_review_fpr`` of legit traffic)
+5. on the test split, once: PR-AUC (simulated and real fraud rate), recall at
+   1% FPR, baseline cost. Nothing is chosen on the test split.
+6. saved as models/xgb_vN/; models/CURRENT moves to it only if it passes the
+   fixed acceptance gates (``model.acceptance``)
 """
 
 from __future__ import annotations
 
 import argparse
 import csv
+import hashlib
 import json
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -25,74 +31,145 @@ import xgboost as xgb
 from etl.features import FEATURE_VERSION
 from ml import baseline
 from ml.dataset import categories, chronological_split, column_names, labels, load_rows, to_matrix
-from ml.metrics import pr_auc, prevalence_weights, recall_at_fpr
+from ml.metrics import pr_auc, prevalence_weights, recall_at_fpr, threshold_at_fpr
 from simulator.profiles import load_yaml
 
 REPO = Path(__file__).resolve().parents[1]
-DEFAULTS = {
+DEFAULTS: dict[str, Any] = {
     "target_fraud_rate": 0.001,
-    "split": [0.70, 0.15, 0.15],
+    "split": [0.60, 0.15, 0.10, 0.15],
     "fpr_for_recall": 0.01,
+    "agent_review_fpr": 0.01,
     "xgboost": {"n_estimators": 400, "max_depth": 4, "learning_rate": 0.05, "subsample": 0.9,
                 "colsample_bytree": 0.9, "early_stopping_rounds": 40},
+    "acceptance": {"min_test_fraud_rows": 20, "min_pr_auc_at_target_rate": 0.3, "min_recall_at_fpr": 0.5},
 }
 
 
-def to_score(proba: np.ndarray) -> np.ndarray:
-    """Risk score 0-100 (one decimal) from the model probability."""
-    return np.round(100.0 * np.asarray(proba), 1)
+# -- calibration ---------------------------------------------------------------
+
+def _logit(p: np.ndarray) -> np.ndarray:
+    p = np.clip(np.asarray(p, dtype=float), 1e-7, 1 - 1e-7)
+    return np.log(p / (1 - p))
 
 
-def predict(model: xgb.Booster, d: xgb.DMatrix) -> np.ndarray:
-    """Probability of fraud, using the trees up to the best validation round."""
-    best = getattr(model, "best_iteration", None)
+def fit_platt(raw: np.ndarray, y: np.ndarray, w: np.ndarray, iters: int = 50) -> tuple[float, float]:
+    """Weighted logistic regression of y on logit(raw): P = sigmoid(a * logit(raw) + b)."""
+    x, y, w = _logit(raw), np.asarray(y, dtype=float), np.asarray(w, dtype=float)
+    a, b = 1.0, 0.0
+    for _ in range(iters):  # Newton steps with a small ridge for stability
+        p = 1 / (1 + np.exp(-(a * x + b)))
+        g = np.array([np.sum(w * (p - y) * x), np.sum(w * (p - y))]) + 1e-3 * np.array([a - 1, b])
+        h = w * p * (1 - p)
+        H = np.array([[np.sum(h * x * x), np.sum(h * x)], [np.sum(h * x), np.sum(h)]]) + 1e-3 * np.eye(2)
+        step = np.linalg.solve(H, g)
+        a, b = a - step[0], b - step[1]
+        if np.max(np.abs(step)) < 1e-8:
+            break
+    return float(a), float(b)
+
+
+def to_score(raw: np.ndarray, platt: tuple[float, float]) -> np.ndarray:
+    """Risk score 0-100: calibrated probability of fraud at the real fraud rate, x 100."""
+    a, b = platt
+    return np.round(100.0 / (1 + np.exp(-(a * _logit(raw) + b))), 2)
+
+
+def predict(model: xgb.Booster, d: xgb.DMatrix, best: int | None = None) -> np.ndarray:
+    """Raw model output, using the trees up to the best validation round."""
+    best = getattr(model, "best_iteration", None) if best is None else best
     return model.predict(d, iteration_range=(0, best + 1) if best is not None else (0, 0))
 
+
+# -- store ---------------------------------------------------------------------
 
 def _next_version(store: Path) -> int:
     nums = [int(p.name.split("_v")[1]) for p in store.glob("xgb_v*") if p.name.split("_v")[1].isdigit()]
     return max(nums, default=0) + 1
 
 
-def train(table: str | Path, store: str | Path = REPO / "models", config: dict | None = None, seed: int = 42) -> dict[str, Any]:
+def _git_commit() -> str | None:
+    try:
+        return subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"], capture_output=True,
+                              text=True, check=True).stdout.strip()
+    except Exception:
+        return None
+
+
+def acceptance(metrics: dict[str, Any], fraud_test: int, gates: dict[str, Any]) -> list[str]:
+    """Fixed gates a model must pass to be used. Returns the failed gates."""
+    failed = []
+    if fraud_test < gates["min_test_fraud_rows"]:
+        failed.append(f"test fraud rows {fraud_test} < {gates['min_test_fraud_rows']}")
+    if not metrics["test_pr_auc_at_target_rate"] >= gates["min_pr_auc_at_target_rate"]:
+        failed.append(f"PR-AUC {metrics['test_pr_auc_at_target_rate']} < {gates['min_pr_auc_at_target_rate']}")
+    if not metrics["test_recall_at_fpr"] >= gates["min_recall_at_fpr"]:
+        failed.append(f"recall {metrics['test_recall_at_fpr']} < {gates['min_recall_at_fpr']}")
+    return failed
+
+
+def promote(store: Path, version: int, failed_gates: list[str]) -> bool:
+    if failed_gates:
+        return False
+    (store / "CURRENT").write_text(str(version))
+    return True
+
+
+# -- training ------------------------------------------------------------------
+
+def train(table: str | Path, store: str | Path = REPO / "models", config: dict | None = None,
+          seed: int = 42, truth: str | Path | None = None) -> dict[str, Any]:
     cfg_all = config if config is not None else load_yaml(REPO / "config" / "simulator.yaml")
-    cfg = {**DEFAULTS, **(cfg_all.get("model") or {})}
+    user = cfg_all.get("model") or {}
+    cfg = {**DEFAULTS, **user,
+           "xgboost": {**DEFAULTS["xgboost"], **(user.get("xgboost") or {})},
+           "acceptance": {**DEFAULTS["acceptance"], **(user.get("acceptance") or {})}}
     costs = cfg_all.get("costs") or {}
     target = float(cfg["target_fraud_rate"])
 
     rows = load_rows(table)
-    tr, va, te = chronological_split(rows, tuple(cfg["split"]))
+    tr, va, ca, te = chronological_split(rows, tuple(cfg["split"]))
     cats = categories(tr)
-    Xtr, Xva, Xte = (to_matrix(r, cats) for r in (tr, va, te))
-    ytr, yva, yte = labels(tr), labels(va), labels(te)
-    if ytr.sum() == 0 or yva.sum() == 0 or yte.sum() == 0:
-        raise ValueError(f"every split needs fraud rows (train {ytr.sum()}, val {yva.sum()}, test {yte.sum()}); simulate longer")
+    X = {k: to_matrix(r, cats) for k, r in (("tr", tr), ("va", va), ("ca", ca), ("te", te))}
+    y = {"tr": labels(tr), "va": labels(va), "ca": labels(ca), "te": labels(te)}
+    empty = [k for k in y if y[k].sum() == 0]
+    if empty:
+        raise ValueError(f"splits without fraud rows: {empty} ({ {k: int(v.sum()) for k, v in y.items()} }); simulate longer")
 
-    params = {**DEFAULTS["xgboost"], **dict(cfg["xgboost"])}
-    rounds, patience = int(params.pop("n_estimators")), int(params.pop("early_stopping_rounds"))
+    p = dict(cfg["xgboost"])
+    rounds, patience = int(p.pop("n_estimators")), int(p.pop("early_stopping_rounds"))
     booster_params = {
         "objective": "binary:logistic", "eval_metric": "aucpr", "seed": seed, "nthread": 2,
-        "scale_pos_weight": float((ytr == 0).sum() / ytr.sum()),
-        "max_depth": params["max_depth"], "eta": params["learning_rate"],
-        "subsample": params["subsample"], "colsample_bytree": params["colsample_bytree"],
+        "scale_pos_weight": float((y["tr"] == 0).sum() / y["tr"].sum()),
+        "max_depth": p["max_depth"], "eta": p["learning_rate"],
+        "subsample": p["subsample"], "colsample_bytree": p["colsample_bytree"],
     }
-    dtr, dva, dte = xgb.DMatrix(Xtr, ytr), xgb.DMatrix(Xva, yva), xgb.DMatrix(Xte)
-    model = xgb.train(booster_params, dtr, rounds, evals=[(dva, "validation")],
+    model = xgb.train(booster_params, xgb.DMatrix(X["tr"], y["tr"]), rounds,
+                      evals=[(xgb.DMatrix(X["va"], y["va"]), "validation")],
                       early_stopping_rounds=patience, verbose_eval=False)
+    raw = {k: predict(model, xgb.DMatrix(X[k])) for k in ("ca", "te")}
 
-    s_va = to_score(predict(model, dva))
-    s_te = to_score(predict(model, dte))
-    amt_va = np.array([float(r["amount"]) for r in va])
+    platt = fit_platt(raw["ca"], y["ca"], prevalence_weights(y["ca"], target))
+    s_ca, s_te = to_score(raw["ca"], platt), to_score(raw["te"], platt)
+    amt_ca = np.array([float(r["amount"]) for r in ca])
     amt_te = np.array([float(r["amount"]) for r in te])
-    threshold, _ = baseline.choose_threshold(yva, s_va, amt_va, costs, target)
-    recall, recall_thr = recall_at_fpr(yte, s_te, float(cfg["fpr_for_recall"]))
+
+    alert_from, _ = baseline.choose_threshold(y["ca"], s_ca, amt_ca, costs, target)
+    agent_from = min(threshold_at_fpr(y["ca"], s_ca, float(cfg["agent_review_fpr"])), alert_from)
+    bands = {"medium": agent_from, "high": alert_from}
+
+    recall, recall_thr = recall_at_fpr(y["te"], s_te, float(cfg["fpr_for_recall"]))
+    test_bands = {b: int(np.sum([band_of(s, bands) == b for s in s_te])) for b in ("low", "medium", "high")}
     metrics = {
-        "test_pr_auc_simulated_rate": round(pr_auc(yte, s_te), 4),
-        "test_pr_auc_at_target_rate": round(pr_auc(yte, s_te, prevalence_weights(yte, target)), 4),
-        f"test_recall_at_fpr_{cfg['fpr_for_recall']}": round(recall, 4),
-        "test_score_at_that_fpr": recall_thr,
-        "baseline_test": baseline.summary(yte, s_te, amt_te, threshold, costs, target),
+        "test_pr_auc_simulated_rate": round(pr_auc(y["te"], s_te), 4),
+        "test_pr_auc_at_target_rate": round(pr_auc(y["te"], s_te, prevalence_weights(y["te"], target)), 4),
+        "test_recall_at_fpr": round(recall, 4),
+        "test_threshold_at_fpr": recall_thr,
+        "fpr_for_recall": float(cfg["fpr_for_recall"]),
+        "test_rows_per_band": test_bands,
+        "baseline_test": baseline.summary(y["te"], s_te, amt_te, alert_from, costs, target),
     }
+    failed = acceptance(metrics, int(y["te"].sum()), cfg["acceptance"])
 
     store = Path(store)
     store.mkdir(parents=True, exist_ok=True)
@@ -105,44 +182,91 @@ def train(table: str | Path, store: str | Path = REPO / "models", config: dict |
         "feature_version": FEATURE_VERSION,
         "columns": column_names(cats),
         "categories": cats,
-        "table": str(table),
-        "rows": {"train": len(tr), "validation": len(va), "test": len(te)},
-        "fraud_rows": {"train": int(ytr.sum()), "validation": int(yva.sum()), "test": int(yte.sum())},
-        "test_period": [te[0]["score_time"], te[-1]["score_time"]],
+        "score_meaning": "calibrated probability of fraud at target_fraud_rate, x 100",
+        "platt": list(platt),
+        "best_iteration": int(model.best_iteration),
+        "risk_bands": bands,
+        "baseline_threshold": alert_from,
         "target_fraud_rate": target,
-        "best_iteration": int(getattr(model, "best_iteration", rounds - 1)),
-        "baseline_threshold": threshold,
-        "risk_bands": cfg_all.get("model", {}).get("risk_bands", {"medium": 30, "high": 70}),
         "costs": {**baseline.DEFAULT_COSTS, **costs},
+        "data": {
+            "table": str(table),
+            "sha256": hashlib.sha256(Path(table).read_bytes()).hexdigest(),
+            "rows": {k: len(v) for k, v in (("train", tr), ("validation", va), ("calibration", ca), ("test", te))},
+            "fraud_rows": {k: int(y[s].sum()) for k, s in (("train", "tr"), ("validation", "va"),
+                                                          ("calibration", "ca"), ("test", "te"))},
+            "test_period": [te[0]["score_time"], te[-1]["score_time"]],
+        },
+        "training": {"seed": seed, "split": cfg["split"], "params": booster_params, "rounds": rounds,
+                     "early_stopping_rounds": patience, "xgboost_version": xgb.__version__,
+                     "git_commit": _git_commit()},
         "metrics": metrics,
+        "acceptance": {"gates": cfg["acceptance"], "failed": failed},
     }
+    gt = _write_test_scores(out / "test_scores.csv", te, y["te"], s_te, bands, alert_from, truth)
+    if gt:
+        metrics["test_by_scenario"] = by_scenario(te, s_te, alert_from, gt)
     (out / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
-    with (out / "test_scores.csv").open("w", encoding="utf-8", newline="") as f:
+
+    promoted = promote(store, version, failed)
+    return {"version": version, "promoted": promoted, "failed_gates": failed, "risk_bands": bands,
+            "path": str(out), **metrics}
+
+
+def band_of(score: float, bands: dict[str, float]) -> str:
+    return "high" if score >= bands["high"] else "medium" if score >= bands["medium"] else "low"
+
+
+def by_scenario(rows, scores, threshold, gt) -> dict[str, Any]:
+    """Per attack type, on the true labels: transactions alerted, attacks with
+    at least one alert, attacks whose first test transaction is alerted."""
+    out: dict[str, Any] = {}
+    attacks: dict[tuple[str, str], list[tuple[str, float]]] = {}
+    for r, s in zip(rows, scores):
+        t = gt.get(r["event_id"], {})
+        if t.get("is_fraud"):
+            attacks.setdefault((t.get("scenario") or "unknown", t.get("attack_id") or r["event_id"]), []).append(
+                (r["score_time"], float(s)))
+    for scen in sorted({k[0] for k in attacks}):
+        groups = [sorted(v) for k, v in attacks.items() if k[0] == scen]
+        txn = [s for g in groups for _, s in g]
+        out[scen] = {
+            "attacks": len(groups),
+            "transactions": len(txn),
+            "txn_alerted": round(float(np.mean([s >= threshold for s in txn])), 3),
+            "attacks_with_an_alert": round(float(np.mean([any(s >= threshold for _, s in g) for g in groups])), 3),
+            "attacks_first_txn_alerted": round(float(np.mean([g[0][1] >= threshold for g in groups])), 3),
+        }
+    return out
+
+
+def _write_test_scores(path, rows, y, scores, bands, threshold, truth) -> dict[str, Any]:
+    """Test-split scores for evaluation (T14). With --truth, adds scenario and attack_id."""
+    gt = {}
+    if truth:
+        for line in Path(truth).read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                r = json.loads(line)
+                gt[r["event_id"]] = r
+    with Path(path).open("w", encoding="utf-8", newline="") as f:
         w = csv.writer(f)
-        w.writerow(["event_id", "score_time", "amount", "is_fraud", "score", "decision"])
-        for r, y, s in zip(te, yte, s_te):
-            w.writerow([r["event_id"], r["score_time"], r["amount"], int(y), s, baseline.decide(s, threshold)])
-
-    promoted = _promote(store, version, metrics["test_pr_auc_at_target_rate"])
-    return {"version": version, "promoted": promoted, "path": str(out), **metrics}
-
-
-def _promote(store: Path, version: int, pr_auc_value: float) -> bool:
-    current = store / "CURRENT"
-    if current.exists():
-        old = json.loads((store / f"xgb_v{current.read_text().strip()}" / "meta.json").read_text())
-        if pr_auc_value < old["metrics"]["test_pr_auc_at_target_rate"]:
-            return False
-    current.write_text(str(version))
-    return True
+        w.writerow(["event_id", "score_time", "amount", "is_fraud", "score", "risk_band", "decision",
+                    "true_is_fraud", "scenario", "attack_id"])
+        for r, yi, s in zip(rows, y, scores):
+            t = gt.get(r["event_id"], {})
+            w.writerow([r["event_id"], r["score_time"], r["amount"], int(yi), s, band_of(s, bands),
+                        baseline.decide(s, threshold), t.get("is_fraud", ""), t.get("scenario") or "",
+                        t.get("attack_id") or ""])
+    return gt
 
 
 def main(argv: list[str] | None = None) -> None:
     p = argparse.ArgumentParser(description="Train the XGBoost risk model")
     p.add_argument("--table", required=True, help="ETL training file (.csv or .jsonl)")
     p.add_argument("--store", default=str(REPO / "models"))
+    p.add_argument("--truth", help="ground_truth.jsonl, adds scenario/attack_id to test_scores.csv (evaluation only)")
     args = p.parse_args(argv)
-    print(json.dumps(train(args.table, args.store), indent=2))
+    print(json.dumps(train(args.table, args.store, truth=args.truth), indent=2))
 
 
 if __name__ == "__main__":

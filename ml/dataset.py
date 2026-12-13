@@ -64,12 +64,13 @@ def labels(rows: list[dict[str, Any]]) -> np.ndarray:
     return np.array([int(float(r["is_fraud"])) for r in rows])
 
 
-def chronological_split(
-    rows: list[dict[str, Any]], fractions: tuple[float, float, float]
-) -> tuple[list, list, list]:
-    """Train on the oldest rows, choose thresholds on the next, test on the newest."""
+def chronological_split(rows: list[dict[str, Any]], fractions: tuple[float, ...]) -> tuple[list, ...]:
+    """Consecutive time periods, oldest first (e.g. train / validation / calibration / test)."""
     rows = sorted(rows, key=lambda r: (r["score_time"], r["event_id"]))
-    n = len(rows)
-    a = int(n * fractions[0])
-    b = int(n * (fractions[0] + fractions[1]))
-    return rows[:a], rows[a:b], rows[b:]
+    n, parts, start, acc = len(rows), [], 0, 0.0
+    for i, f in enumerate(fractions):
+        acc += f
+        end = n if i == len(fractions) - 1 else int(n * acc)
+        parts.append(rows[start:end])
+        start = end
+    return tuple(parts)

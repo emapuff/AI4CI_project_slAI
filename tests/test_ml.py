@@ -11,7 +11,7 @@ from ml import baseline
 from ml.dataset import categories, chronological_split, column_names, to_matrix
 from ml.metrics import pr_auc, prevalence_weights, recall_at_fpr
 from ml.score import Scorer
-from ml.train import _promote, train
+from ml.train import acceptance, fit_platt, promote, to_score, train
 
 
 def test_pr_auc_perfect_random_and_weighted():
@@ -26,8 +26,12 @@ def test_pr_auc_perfect_random_and_weighted():
 def test_recall_at_fpr():
     y = np.array([0] * 100 + [1] * 4)
     s = np.r_[np.arange(100) / 100, [0.995, 0.985, 0.5, 0.1]]
-    recall, thr = recall_at_fpr(y, s, 0.01)  # one legit (0.99) may be above
-    assert thr == pytest.approx(0.98) and recall == pytest.approx(0.5)
+    recall, thr = recall_at_fpr(y, s, 0.01)  # one legit (0.99) may be flagged
+    assert thr == pytest.approx(0.985) and recall == pytest.approx(0.5)
+    assert np.mean(s[y == 0] >= thr) <= 0.01  # FPR holds with the production comparator (>=)
+    tied = np.array([0.5] * 10 + [0.9])
+    _, t2 = recall_at_fpr(np.array([0] * 10 + [1]), tied, 0.05)
+    assert t2 == pytest.approx(0.9)  # a tie group of legit scores is never split
 
 
 def test_matrix_keeps_unknown_as_nan_and_unknown_category_as_zeros():
@@ -73,11 +77,14 @@ def _synthetic_table(path, n=3000, seed=0):
 
 def test_train_store_and_score(tmp_path):
     table = tmp_path / "training.jsonl"
-    _synthetic_table(table)
-    cfg = {"model": {"xgboost": {"n_estimators": 60}}, "costs": {}}
+    _synthetic_table(table, n=4000)
+    cfg = {"model": {"xgboost": {"n_estimators": 60}, "acceptance": {"min_test_fraud_rows": 5}}, "costs": {}}
     res = train(table, tmp_path / "models", cfg)
-    assert res["version"] == 1 and res["promoted"]
+    assert res["version"] == 1 and res["promoted"], res["failed_gates"]
     assert res["test_pr_auc_simulated_rate"] > 0.5
+    bands = res["test_rows_per_band"]
+    assert bands["low"] > 0 and bands["high"] > 0  # every routing branch is reachable
+    assert res["risk_bands"]["medium"] <= res["risk_bands"]["high"]
     v1 = tmp_path / "models" / "xgb_v1"
     assert {"model.json", "meta.json", "test_scores.csv"} <= {p.name for p in v1.iterdir()}
 
@@ -91,11 +98,21 @@ def test_train_store_and_score(tmp_path):
     assert s > quiet
 
 
-def test_worse_model_is_not_promoted(tmp_path):
-    for v, auc in ((1, 0.8), (2, 0.6)):
-        d = tmp_path / f"xgb_v{v}"
-        d.mkdir()
-        (d / "meta.json").write_text(json.dumps({"metrics": {"test_pr_auc_at_target_rate": auc}}))
-    assert _promote(tmp_path, 1, 0.8)
-    assert not _promote(tmp_path, 2, 0.6)
-    assert (tmp_path / "CURRENT").read_text() == "1"
+def test_acceptance_gates_decide_promotion(tmp_path):
+    gates = {"min_test_fraud_rows": 20, "min_pr_auc_at_target_rate": 0.3, "min_recall_at_fpr": 0.5}
+    good = {"test_pr_auc_at_target_rate": 0.6, "test_recall_at_fpr": 0.8}
+    assert acceptance(good, 30, gates) == []
+    assert len(acceptance(good, 5, gates)) == 1  # too few test frauds to trust
+    assert len(acceptance({"test_pr_auc_at_target_rate": 0.1, "test_recall_at_fpr": 0.2}, 30, gates)) == 2
+    assert not promote(tmp_path, 1, ["x"]) and not (tmp_path / "CURRENT").exists()
+    assert promote(tmp_path, 2, []) and (tmp_path / "CURRENT").read_text() == "2"
+
+
+def test_calibrated_score_matches_the_target_rate():
+    rng = np.random.default_rng(1)
+    y = (rng.random(20000) < 0.03).astype(int)
+    raw = np.clip(np.where(y == 1, rng.beta(5, 2, len(y)), rng.beta(2, 5, len(y))), 1e-4, 1 - 1e-4)
+    platt = fit_platt(raw, y, prevalence_weights(y, 0.001))
+    s = to_score(raw, platt)
+    w = prevalence_weights(y, 0.001)
+    assert np.sum(w * s / 100) / np.sum(w) == pytest.approx(0.001, rel=0.25)  # mean score ~ real fraud rate

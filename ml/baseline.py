@@ -9,8 +9,13 @@ No agent. What each decision costs (``costs:`` in config/simulator.yaml):
     legit, ALERT_USER  alert_eur, plus wrong_cancel_eur when the real user
                        misses the alert (probability legit_miss_alert_prob)
 
-The threshold is the one with the lowest expected cost on the validation
+The threshold is the one with the lowest expected cost on the calibration
 split, at the real fraud rate (``model.target_fraud_rate``).
+
+``decide`` returns the immediate action. ``CANCEL`` is not chosen by the
+baseline: it follows later, when an ALERT_USER times out or the user answers
+"not me" (``SimulationEngine.apply_decision``). A timeout stays labelled
+"uncertain", even though the payment is cancelled.
 """
 
 from __future__ import annotations
@@ -43,12 +48,17 @@ def expected_cost(y, score, amount, threshold, costs=None, target_rate=None) -> 
 
 
 def choose_threshold(y, score, amount, costs=None, target_rate=None) -> tuple[float, float]:
-    """Threshold on the 0-100 score with the lowest expected cost. Returns (threshold, cost)."""
-    best = (101.0, expected_cost(y, score, amount, 101.0, costs, target_rate))  # alert nothing
-    for t in range(1, 101):
-        cost = expected_cost(y, score, amount, float(t), costs, target_rate)
+    """Threshold with the lowest expected cost. Returns (threshold, cost).
+
+    Candidates: every distinct score (alert it and above), plus 0 (alert all)
+    and 101 (alert nothing).
+    """
+    candidates = [101.0, 0.0] + sorted({float(s) for s in np.asarray(score, dtype=float)})
+    best = (101.0, float("inf"))
+    for t in candidates:
+        cost = expected_cost(y, score, amount, t, costs, target_rate)
         if cost < best[1]:
-            best = (float(t), cost)
+            best = (t, cost)
     return best
 
 
