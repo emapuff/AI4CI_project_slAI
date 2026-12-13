@@ -1,0 +1,167 @@
+{
+  "version": 1,
+  "feature_version": "2",
+  "columns": [
+    "amount",
+    "hour_of_day",
+    "ip_country_mismatch",
+    "shipping_country_mismatch",
+    "txn_count_10m",
+    "txn_count_1h",
+    "txn_count_24h",
+    "amount_sum_1h",
+    "amount_sum_24h",
+    "distinct_merchants_1h",
+    "seconds_since_last_txn",
+    "card_amount_mean",
+    "amount_to_card_mean",
+    "device_new_for_card",
+    "ctx_observed_1h",
+    "ctx_vpn_proxy_1h",
+    "ctx_new_device_1h",
+    "ctx_login_anomaly_1h",
+    "ctx_events_24h",
+    "seconds_since_last_context",
+    "seconds_since_new_device",
+    "channel=C",
+    "channel=H",
+    "channel=R",
+    "channel=S",
+    "channel=W",
+    "merchant_category=digital_goods",
+    "merchant_category=dining",
+    "merchant_category=electronics",
+    "merchant_category=groceries",
+    "merchant_category=retail",
+    "merchant_category=travel"
+  ],
+  "categories": {
+    "channel": [
+      "C",
+      "H",
+      "R",
+      "S",
+      "W"
+    ],
+    "merchant_category": [
+      "digital_goods",
+      "dining",
+      "electronics",
+      "groceries",
+      "retail",
+      "travel"
+    ]
+  },
+  "score_meaning": "calibrated probability of fraud at target_fraud_rate, x 100",
+  "platt": [
+    1.1582813651616588,
+    -4.880074965030556
+  ],
+  "best_iteration": 63,
+  "risk_bands": {
+    "medium": 0.34,
+    "high": 5.91
+  },
+  "baseline_threshold": 5.91,
+  "target_fraud_rate": 0.001,
+  "costs": {
+    "alert_eur": 1.0,
+    "wrong_cancel_eur": 25.0,
+    "legit_miss_alert_prob": 0.1
+  },
+  "data": {
+    "table": "out_week3_24h/training.csv",
+    "sha256": "852e15e6eaf6ca08803f8a77a8c8e28343e170a7683c2aedb45e7a1b3080bdf2",
+    "rows": {
+      "train": 17487,
+      "validation": 4371,
+      "calibration": 2915,
+      "test": 4372
+    },
+    "fraud_rows": {
+      "train": 477,
+      "validation": 66,
+      "calibration": 67,
+      "test": 138
+    },
+    "test_period": [
+      "2026-12-14T21:46:50.000Z",
+      "2026-12-14T23:59:59.000Z"
+    ]
+  },
+  "training": {
+    "seed": 42,
+    "split": [
+      0.6,
+      0.15,
+      0.1,
+      0.15
+    ],
+    "params": {
+      "objective": "binary:logistic",
+      "eval_metric": "aucpr",
+      "seed": 42,
+      "nthread": 2,
+      "scale_pos_weight": 35.660377358490564,
+      "max_depth": 4,
+      "eta": 0.05,
+      "subsample": 0.9,
+      "colsample_bytree": 0.9
+    },
+    "rounds": 400,
+    "early_stopping_rounds": 40,
+    "xgboost_version": "3.2.0",
+    "git_commit": "ee0f909a5359d5bfb8314533fbcfea796e3f41c8"
+  },
+  "metrics": {
+    "test_pr_auc_simulated_rate": 0.8598,
+    "test_pr_auc_at_target_rate": 0.4806,
+    "test_recall_at_fpr": 0.6377,
+    "test_threshold_at_fpr": 0.2,
+    "fpr_for_recall": 0.01,
+    "test_rows_per_band": {
+      "low": 4267,
+      "medium": 25,
+      "high": 80
+    },
+    "baseline_test": {
+      "threshold": 5.91,
+      "cost_per_1000_txn_eur": 52.29,
+      "cost_per_1000_txn_allow_all_eur": 170.59,
+      "fraud_caught": 0.5362318840579711,
+      "fraud_eur_caught_share": 0.7256461241049329,
+      "alerts_per_1000_legit": 1.42
+    },
+    "test_by_scenario": {
+      "account_takeover": {
+        "attacks": 4,
+        "transactions": 8,
+        "txn_alerted": 0.875,
+        "attacks_with_an_alert": 1.0,
+        "attacks_first_txn_alerted": 0.75
+      },
+      "card_testing": {
+        "attacks": 7,
+        "transactions": 119,
+        "txn_alerted": 0.496,
+        "attacks_with_an_alert": 1.0,
+        "attacks_first_txn_alerted": 0.571
+      },
+      "cash_out": {
+        "attacks": 5,
+        "transactions": 15,
+        "txn_alerted": 0.733,
+        "attacks_with_an_alert": 1.0,
+        "attacks_first_txn_alerted": 0.2
+      }
+    }
+  },
+  "acceptance": {
+    "gates": {
+      "min_test_fraud_rows": 20,
+      "min_pr_auc_at_target_rate": 0.3,
+      "min_recall_at_fpr": 0.5
+    },
+    "failed": []
+  }
+}
