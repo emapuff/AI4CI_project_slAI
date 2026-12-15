@@ -1,0 +1,77 @@
+# Local infrastructure for the slAI fraud-detection project (T01).
+#
+#   docker compose up -d        start PostgreSQL and the Redpanda (Kafka API) broker
+#   python -m infra.check       check that everything is reachable
+#   docker compose down         stop (data is kept in named volumes)
+#   docker compose down -v      stop and delete all data (re-runs db/init on next start)
+#
+# Values come from .env (copy .env.example). The defaults below match .env.example.
+# Parquet storage needs no container: it is a local folder (LAKE_URI, default data/lake).
+name: slai
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_DB: ${POSTGRES_DB:-slai}
+      POSTGRES_USER: ${POSTGRES_USER:-slai}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-slai}
+      TZ: UTC
+      PGTZ: UTC
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+      # *.sql files here run once, in name order, when the volume is first created.
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U \"$${POSTGRES_USER}\" -d \"$${POSTGRES_DB}\""]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  # Message broker for the two simulator streams. Kafka-compatible, single container.
+  # Inside the compose network: redpanda:9092. From your machine: localhost:19092.
+  redpanda:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.7
+    command:
+      - redpanda
+      - start
+      - --mode=dev-container
+      - --smp=1
+      - --memory=1G
+      - --kafka-addr=internal://0.0.0.0:9092,external://0.0.0.0:19092
+      - --advertise-kafka-addr=internal://redpanda:9092,external://localhost:19092
+      - --default-log-level=warn
+    ports:
+      - "19092:19092"
+    volumes:
+      - redpanda:/var/lib/redpanda/data
+    healthcheck:
+      test: ["CMD-SHELL", "rpk cluster health | grep -E 'Healthy:.+true' || exit 1"]
+      interval: 5s
+      timeout: 5s
+      retries: 30
+    restart: unless-stopped
+
+  # One-shot job: creates the stream topics, then exits.
+  # Topics are keyed by card_id, so per-card order is kept across partitions.
+  redpanda-init:
+    image: docker.redpanda.com/redpandadata/redpanda:v24.2.7
+    depends_on:
+      redpanda:
+        condition: service_healthy
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - |
+        for t in transactions.raw user.context.events transactions.validated user.context.events.validated; do
+          rpk topic describe "$$t" -X brokers=redpanda:9092 > /dev/null 2>&1 ||
+            rpk topic create "$$t" --partitions 3 -X brokers=redpanda:9092 || exit 1
+        done
+        rpk topic list -X brokers=redpanda:9092
+    restart: "no"
+
+volumes:
+  pgdata:
+  redpanda:

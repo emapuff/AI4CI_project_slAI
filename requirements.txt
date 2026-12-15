@@ -2,3 +2,10 @@ numpy==2.5.5
 pyyaml==6.0.4
 pytest>=8.0
 xgboost==3.4.1
+# infrastructure (T01): PostgreSQL client, Parquet storage, .env loading
+psycopg[binary]>=3.2
+pyarrow>=17.0
+python-dotenv>=1.0
+# ingestion (T07/T08): schema validation and the Redpanda/Kafka client
+pydantic>=2.6
+confluent-kafka>=2.4

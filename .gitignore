@@ -8,3 +8,12 @@ out/
 out_demo/
 out_*/
 models/
+
+# Local environment (copy .env.example to .env)
+.env
+.venv/
+venv/
+.pytest_cache/
+
+# Parquet lake written by infra/lake.py (LAKE_URI, default data/lake)
+data/lake/
