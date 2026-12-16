@@ -79,7 +79,7 @@ def make_transaction(
     has_device = bool(profile.get("has_device_metadata", False))
     device_hash = cardholder.usual_device_hash if has_device else None
 
-    event_id = overrides.pop("event_id", None) or f"txn_{_deterministic_hex(rng, 8)}"
+    event_id = overrides.pop("event_id", None) or f"txn_{_deterministic_hex(rng, 16)}"
     is_fraud = bool(overrides.pop("is_fraud", False))
     scenario = overrides.pop("scenario", None)
     attack_id = overrides.pop("attack_id", None)

@@ -122,7 +122,7 @@ def make_context_event(
 
     event = {
         "stream": STREAM,
-        "event_id": "ctx_" + rng_hex(rng, 4),
+        "event_id": "ctx_" + rng_hex(rng, 8),
         "event_time": iso_z(now),
         "card_id": card.card_id,
         "user_id": card.user_id,
