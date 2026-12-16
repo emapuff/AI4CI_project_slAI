@@ -10,10 +10,15 @@ Flow::
     IngestionPipeline.checkpoint() flushes every sink; only then does the caller
     call Source.commit(). A crash before that re-delivers the messages
     (at-least-once), and deduplication plus ON CONFLICT DO NOTHING absorb them.
+
+Field names, rules, table names and dead-letter reason codes follow
+docs/WEEK2_CONTRACTS.md sections 2, 3 and 6.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -21,7 +26,12 @@ from typing import Any, Literal, Protocol
 
 STREAM_TRANSACTIONS = "transactions.raw"
 STREAM_CONTEXT = "user.context.events"
+STREAM_LABELS = "labels"
+
+# The two live streams (Kafka topics of the same name).
 STREAMS: tuple[str, ...] = (STREAM_TRANSACTIONS, STREAM_CONTEXT)
+# Everything ingestion accepts. Labels arrive later, as files (labels*.jsonl).
+ALL_STREAMS: tuple[str, ...] = (*STREAMS, STREAM_LABELS)
 
 # Validated, normalized events for the online stream processor (T09), keyed by card_id.
 VALIDATED_TOPICS: dict[str, str] = {
@@ -30,44 +40,57 @@ VALIDATED_TOPICS: dict[str, str] = {
 }
 
 # Keys of ValidEvent.data, in storage column order.
-TRANSACTION_FIELDS: tuple[str, ...] = (
-    "event_id",
-    "event_time",
-    "ingest_time",
-    "user_id",
-    "card_id",
-    "card_type",
-    "amount",
-    "currency",
-    "channel",
-    "merchant_category",
-    "merchant_id",
-    "billing_country",
-    "shipping_country",
-    "ip_country",
-    "device_hash",
-    "email_domain",
-)
-CONTEXT_FIELDS: tuple[str, ...] = (
-    "event_id",
-    "event_time",
-    "ingest_time",
-    "user_id",
-    "card_id",
-    "event_type",
-    "vpn_proxy",
-    "vpn_proxy_source",
-    "new_device",
-    "device_first_seen",
-    "login_anomaly",
-)
 FIELDS_BY_STREAM: dict[str, tuple[str, ...]] = {
-    STREAM_TRANSACTIONS: TRANSACTION_FIELDS,
-    STREAM_CONTEXT: CONTEXT_FIELDS,
+    STREAM_TRANSACTIONS: (
+        "event_id",
+        "event_time",
+        "ingest_time",
+        "ingest_seq",
+        "user_id",
+        "card_id",
+        "card_type",
+        "amount",
+        "currency",
+        "channel",
+        "merchant_category",
+        "merchant_id",
+        "billing_country",
+        "shipping_country",
+        "ip_country",
+        "device_hash",
+        "email_domain",
+    ),
+    STREAM_CONTEXT: (
+        "event_id",
+        "event_time",
+        "ingest_time",
+        "ingest_seq",
+        "user_id",
+        "card_id",
+        "event_type",
+        "vpn_proxy",
+        "vpn_proxy_source",
+        "new_device",
+        "device_first_seen",
+        "login_anomaly",
+    ),
+    STREAM_LABELS: ("label_id", "event_id", "card_id", "label", "label_source", "label_time"),
+}
+# The field that identifies a record of each stream.
+ID_FIELD: dict[str, str] = {
+    STREAM_TRANSACTIONS: "event_id",
+    STREAM_CONTEXT: "event_id",
+    STREAM_LABELS: "label_id",
 }
 
-ErrorType = Literal["invalid_json", "unknown_stream", "schema_validation", "event_id_conflict"]
-ERROR_TYPES: tuple[str, ...] = ("invalid_json", "unknown_stream", "schema_validation", "event_id_conflict")
+ReasonCode = Literal["missing_field", "bad_type", "bad_value", "event_after_ingest", "duplicate_conflict"]
+REASON_CODES: tuple[ReasonCode, ...] = (
+    "missing_field",
+    "bad_type",
+    "bad_value",
+    "event_after_ingest",
+    "duplicate_conflict",
+)
 
 
 @dataclass(frozen=True)
@@ -75,45 +98,37 @@ class RawMessage:
     """One message as it arrived, before any validation."""
 
     stream: str
-    """Stream/topic it arrived on: one of STREAMS, or anything else (then rejected as unknown_stream)."""
+    """Stream it arrived on: one of ALL_STREAMS, or anything else (then rejected)."""
     payload: bytes | str | Mapping[str, Any]
     """JSON text (bytes or str) or an already-parsed mapping."""
     source: str
-    """Where it came from, for the dead-letter queue: "kafka:<topic>/<partition>@<offset>", "file:<path>:<line>"."""
-    arrival_time: datetime | None = None
-    """When the system received it (UTC). None -> the pipeline uses the record's
-    optional "emitted_at" envelope field, else its clock."""
+    """Where it came from, for the logs: "kafka:<topic>/<partition>@<offset>", "file:<path>:<line>"."""
 
 
 @dataclass(frozen=True)
 class ValidEvent:
-    """A validated, normalized, first-seen event."""
+    """A validated, normalized, first-seen record."""
 
     stream: str
-    run_id: str
-    event_id: str
+    record_id: str
+    """event_id, or label_id for labels."""
     card_id: str
     data: dict[str, Any]
     """Exactly the keys of FIELDS_BY_STREAM[stream]. Datetimes are tz-aware UTC with
     millisecond precision, amount is a float rounded to 2 decimals, optional fields are None."""
-    payload_hash: str
-    """Hash of the normalized content without ingest_time (32 hex chars)."""
 
 
 @dataclass(frozen=True)
 class Rejection:
     """A message that goes to the dead-letter queue."""
 
-    run_id: str
-    stream: str
-    error_type: ErrorType
-    errors: list[dict[str, Any]]
-    """JSON-serializable details, e.g. [{"loc": ["amount"], "msg": "...", "type": "..."}]."""
-    raw_payload: str
-    """The original message text (bytes decoded as UTF-8 with replacement)."""
-    source: str
     received_at: datetime
-    event_id: str | None = None
+    """Wall-clock time."""
+    stream: str
+    reason_code: ReasonCode
+    error: str
+    raw_record: str
+    """The original message text (bytes decoded as UTF-8 with replacement)."""
 
 
 @dataclass
@@ -172,3 +187,15 @@ def iso_ms(dt: datetime) -> str:
 def to_json_safe(data: Mapping[str, Any]) -> dict[str, Any]:
     """Copy of data with datetimes as iso_ms strings, for JSON messages."""
     return {k: iso_ms(v) if isinstance(v, datetime) else v for k, v in data.items()}
+
+
+def content_hash(data: Mapping[str, Any]) -> str:
+    """Hash of a normalized record's content: "same id, same content" is a duplicate.
+
+    The arrival stamps (ingest_time, ingest_seq) are not content: the same event
+    arriving twice has two arrivals. It can be recomputed from the stored row, so
+    the tables need no extra column for the warm start.
+    """
+    content = {k: v for k, v in data.items() if k not in ("ingest_time", "ingest_seq")}
+    text = json.dumps(to_json_safe(content), sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256(text.encode("ascii")).hexdigest()[:32]

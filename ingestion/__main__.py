@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import argparse
 import logging
-import os
 import signal
 import sys
 import time
@@ -153,7 +152,7 @@ def _build_pipeline(
 ) -> tuple[Any, Any, Any]:
     from infra.settings import load_settings
     from ingestion.dedup import Deduplicator
-    from ingestion.pipeline import IngestionPipeline
+    from ingestion.pipeline import LABEL_RETENTION, IngestionPipeline
 
     settings = load_settings()
     use_topics = _use_topics(args, topics_default=topics_default)
@@ -161,6 +160,8 @@ def _build_pipeline(
     event_sinks: list[Any] = []
     memory_dlq = None
     dedup = Deduplicator(retention=DEDUP_RETENTION)
+    label_dedup = Deduplicator(retention=LABEL_RETENTION)
+    known_transactions = None  # default: the transactions this process has seen
 
     if use_postgres:
         from infra.migrate import apply_migrations
@@ -168,16 +169,19 @@ def _build_pipeline(
         from ingestion.sinks.postgres import (
             PostgresDeadLetterSink,
             PostgresEventSink,
-            load_recent_event_hashes,
+            load_labels,
+            load_recent_events,
         )
 
         with connect(settings) as conn:
             applied = apply_migrations(conn)
             if applied:
                 logger.info("applied migrations: %s", ", ".join(applied))
-            dedup.seed(load_recent_event_hashes(conn, args.run_id, DEDUP_RETENTION))
-        logger.info("deduplicator warmed with %d entries", len(dedup))
+            dedup.seed(load_recent_events(conn, DEDUP_RETENTION))
+            label_dedup.seed(load_labels(conn))
+        logger.info("already stored: %d recent events, %d labels", len(dedup), len(label_dedup))
         event_sink = PostgresEventSink(settings)
+        known_transactions = event_sink.known_transactions
         stack.callback(_quiet(event_sink.close))
         event_sinks.append(event_sink)
         dlq = PostgresDeadLetterSink(settings)
@@ -189,7 +193,7 @@ def _build_pipeline(
         if use_topics:
             logger.warning(
                 "validated topics without PostgreSQL: decisions written later need the "
-                "transactions rows in PostgreSQL (foreign key)"
+                "transactions_raw rows in PostgreSQL (foreign key)"
             )
     if not args.no_parquet:
         from ingestion.sinks.parquet import ParquetEventSink
@@ -207,14 +211,20 @@ def _build_pipeline(
         stack.callback(_quiet(topic_sink.close))
         event_sinks.append(topic_sink)
 
-    pipeline = IngestionPipeline(event_sinks, dlq, run_id=args.run_id, deduplicator=dedup)
+    pipeline = IngestionPipeline(
+        event_sinks,
+        dlq,
+        deduplicator=dedup,
+        label_deduplicator=label_dedup,
+        known_transactions=known_transactions,
+    )
     return pipeline, memory_dlq, topic_sink
 
 
 def cmd_load(args: argparse.Namespace) -> int:
     from ingestion.sources import JsonlSource
 
-    source = JsonlSource(args.paths, wall_clock=args.wall_clock)  # fails fast on missing paths
+    source = JsonlSource(args.paths)  # fails fast on missing paths
     with ExitStack() as stack:
         stack.callback(source.close)
         check_topics(args, raw=False, validated=_use_topics(args, topics_default=False))
@@ -279,7 +289,6 @@ def build_parser() -> argparse.ArgumentParser:
     sub = parser.add_subparsers(dest="command", required=True)
 
     def common(p: argparse.ArgumentParser) -> None:
-        p.add_argument("--run-id", default=os.environ.get("RUN_ID") or "dev")
         p.add_argument("--no-postgres", action="store_true", help="skip PostgreSQL (DLQ kept in memory)")
         p.add_argument("--no-parquet", action="store_true", help="skip the Parquet lake")
         p.add_argument("--no-topics", action="store_true", help="do not publish validated topics")
@@ -287,9 +296,8 @@ def build_parser() -> argparse.ArgumentParser:
         p.add_argument("--lake-uri", default=None)
         p.add_argument("--topic-prefix", default="")
 
-    load = sub.add_parser("load", help="ingest simulator JSONL files or directories")
+    load = sub.add_parser("load", help="ingest simulator JSONL files or directories (events and labels)")
     load.add_argument("paths", nargs="+")
-    load.add_argument("--wall-clock", action="store_true", help="ingest_time = wall clock, not estimated arrival")
     common(load)
     load.set_defaults(func=cmd_load)
 

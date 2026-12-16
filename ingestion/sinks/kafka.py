@@ -7,7 +7,7 @@ import logging
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from ingestion.contracts import VALIDATED_TOPICS, ValidEvent, to_json_safe
+from ingestion.contracts import STREAM_LABELS, VALIDATED_TOPICS, ValidEvent, to_json_safe
 
 logger = logging.getLogger(__name__)
 
@@ -59,6 +59,8 @@ def require_topics(bootstrap_servers: str, topics: Sequence[str], admin: Any = N
 class ValidatedTopicSink:
     """Event sink producing to ``topic_prefix + VALIDATED_TOPICS[stream]``, keyed by card_id.
 
+    The message is the normalized record in the simulator's own layout (``stream`` plus its fields), so
+    a consumer can pass it to ``etl.features.FeatureBuilder`` as it is. Labels are not published.
     At-least-once: consumers must deduplicate by event_id.
     """
 
@@ -85,19 +87,15 @@ class ValidatedTopicSink:
 
     def write(self, events: Sequence[ValidEvent]) -> None:
         for event in events:
-            value = {
-                "stream": event.stream,
-                "run_id": event.run_id,
-                "payload_hash": event.payload_hash,
-                **to_json_safe(event.data),
-            }
+            if event.stream == STREAM_LABELS:
+                continue
+            value = {"stream": event.stream, **to_json_safe(event.data)}
             produce_with_retry(
                 self._producer,
                 self.topic_prefix + VALIDATED_TOPICS[event.stream],
                 should_stop=self._should_stop,
                 key=event.card_id,
                 value=json.dumps(value),
-                timestamp=int(event.data["ingest_time"].timestamp() * 1000),
                 on_delivery=self._on_delivery,
             )
         self._producer.poll(0)

@@ -37,8 +37,8 @@ def check_broker(settings: Settings) -> str:
 
 def check_lake(settings: Settings) -> str:
     records = [
-        {"event_id": "hc_1", "event_time": "2026-12-14T00:00:00.000Z", "value": 1},
-        {"event_id": "hc_2", "event_time": "2026-12-15T00:00:00.000Z", "value": 2},
+        {"event_id": "hc_1", "ingest_time": "2026-12-14T00:00:00.000Z", "value": 1},
+        {"event_id": "hc_2", "ingest_time": "2026-12-15T00:00:00.000Z", "value": 2},
     ]
     try:
         lake.write_records(_HEALTHCHECK_STREAM, records, lake_uri=settings.lake_uri)

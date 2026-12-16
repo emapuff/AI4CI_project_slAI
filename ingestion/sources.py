@@ -1,10 +1,7 @@
 """Message sources: simulator JSONL files and Kafka topics.
 
-JSONL files carry no arrival timestamps, so the simulated arrival time of each
-line is estimated: the record's ``emitted_at`` if present, else the running
-maximum of ``event_time`` over the file so far (lines are written in arrival
-order, and normal records arrive at their event time). Lines of several files
-are merged by that estimate, so the streams interleave as they arrived.
+Files are read in arrival order: the records of both streams are merged by
+``ingest_seq``, and label files come after them (a label needs its transaction).
 """
 
 from __future__ import annotations
@@ -13,36 +10,31 @@ import heapq
 import json
 import logging
 from collections.abc import Iterator, Sequence
-from datetime import datetime, timezone
+from fnmatch import fnmatch
 from itertools import islice
 from pathlib import Path
 from typing import IO, Any
 
-from ingestion.contracts import STREAMS, RawMessage
+from ingestion.contracts import ALL_STREAMS, STREAM_CONTEXT, STREAM_LABELS, STREAM_TRANSACTIONS, STREAMS, RawMessage
 
 logger = logging.getLogger(__name__)
 
-_MIN_TIME = datetime.min.replace(tzinfo=timezone.utc)
+# The same file names as etl/loader.py. Every label producer writes its own labels.*.jsonl.
+FILE_PATTERNS: dict[str, str] = {
+    STREAM_TRANSACTIONS: "transactions.raw.jsonl",
+    STREAM_CONTEXT: "user.context.events.jsonl",
+    STREAM_LABELS: "labels*.jsonl",
+}
 
 
-def _parse_time(value: Any) -> datetime | None:
-    """Parse an ISO 8601 string with timezone to UTC; None when not possible."""
-    if not isinstance(value, str):
-        return None
-    try:
-        dt = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        return None
-    return dt.astimezone(timezone.utc)
+def _stream_of(file: Path) -> str | None:
+    return next((s for s, pattern in FILE_PATTERNS.items() if fnmatch(file.name, pattern)), None)
 
 
 class JsonlSource:
-    """Reads simulator JSONL files (or directories of them) in estimated arrival order."""
+    """Reads simulator JSONL files (or directories of them) in arrival order."""
 
-    def __init__(self, paths: Sequence[str | Path], *, wall_clock: bool = False) -> None:
-        self.wall_clock = wall_clock
+    def __init__(self, paths: Sequence[str | Path], *, streams: Sequence[str] = ALL_STREAMS) -> None:
         self._files: list[tuple[str, Path]] = []
         self._handles: list[IO[str]] = []
         self._iter: Iterator[RawMessage] | None = None
@@ -50,56 +42,39 @@ class JsonlSource:
             path = Path(raw)
             if not path.exists():
                 raise FileNotFoundError(f"no such file or directory: {path}")
-            candidates = sorted(path.glob("*.jsonl")) if path.is_dir() else [path]
-            for file in candidates:
-                stream = file.name[: -len(".jsonl")] if file.name.endswith(".jsonl") else file.name
-                if stream not in STREAMS:
-                    logger.info("skipping %s: %r is not an ingestion stream", file, stream)
-                    continue
-                self._files.append((stream, file))
+            for file in sorted(path.glob("*.jsonl")) if path.is_dir() else [path]:
+                stream = _stream_of(file)
+                if stream in streams:
+                    self._files.append((stream, file))
+                else:
+                    logger.info("skipping %s", file)
         if not self._files:
             logger.warning("no ingestion stream files found in %s", [str(p) for p in paths])
 
-    def _file_messages(self, stream: str, path: Path) -> Iterator[tuple[datetime, RawMessage]]:
+    def _file_messages(self, stream: str, path: Path) -> Iterator[tuple[tuple[int, int], RawMessage]]:
         handle = path.open("r", encoding="utf-8", errors="replace")
         self._handles.append(handle)
-        running_max: datetime | None = None
+        # Lines are written in arrival order. A line without a usable ingest_seq keeps the place of
+        # the line before it, so each file stays sorted for the merge.
+        seq = 0
         for lineno, line in enumerate(handle, start=1):
             text = line.strip()
             if not text:
                 continue
-            emitted: datetime | None = None
-            try:
-                obj = json.loads(text)
-            except ValueError:
-                obj = None
-            if isinstance(obj, dict):
-                event_time = _parse_time(obj.get("event_time"))
-                if event_time is not None and (running_max is None or event_time > running_max):
-                    running_max = event_time
-                emitted = _parse_time(obj.get("emitted_at"))
-            estimate = emitted or running_max
-            message = RawMessage(
-                stream=stream,
-                payload=text,
-                source=f"file:{path}:{lineno}",
-                arrival_time=None if self.wall_clock else estimate,
-            )
-            yield (estimate or _MIN_TIME), message
-
-    def _merged(self) -> Iterator[RawMessage]:
-        streams = [self._file_messages(stream, path) for stream, path in self._files]
-        for _, message in heapq.merge(*streams, key=lambda item: item[0]):
-            yield message
+            if stream != STREAM_LABELS:
+                seq = max(seq, _ingest_seq(text))
+            yield (int(stream == STREAM_LABELS), seq), RawMessage(stream, text, f"file:{path}:{lineno}")
 
     def iter_lines(self) -> Iterator[RawMessage]:
-        """Yield every line as a RawMessage in estimated arrival order."""
-        return self._merged()
+        """Every line as a RawMessage, in arrival order."""
+        files = [self._file_messages(stream, path) for stream, path in self._files]
+        for _, message in heapq.merge(*files, key=lambda item: item[0]):
+            yield message
 
     def poll(self, max_messages: int, timeout_s: float = 0.0) -> list[RawMessage]:
         """Next chunk of messages; an empty list when exhausted."""
         if self._iter is None:
-            self._iter = self._merged()
+            self._iter = self.iter_lines()
         return list(islice(self._iter, max_messages))
 
     def commit(self) -> None:
@@ -109,7 +84,14 @@ class JsonlSource:
         for handle in self._handles:
             handle.close()
         self._handles.clear()
-        self._iter = None
+
+
+def _ingest_seq(line: str) -> int:
+    try:
+        seq = json.loads(line).get("ingest_seq")
+    except (ValueError, AttributeError, RecursionError):
+        return 0
+    return seq if isinstance(seq, int) else 0
 
 
 class KafkaSource:
@@ -151,17 +133,11 @@ class KafkaSource:
                     logger.warning("kafka consumer error: %s", err)
                 continue
             topic = msg.topic()
-            stream = topic[len(self.topic_prefix):] if topic.startswith(self.topic_prefix) else topic
-            arrival: datetime | None = None
-            ts_type, ts = msg.timestamp()
-            if ts_type != 0 and ts is not None and ts >= 0:
-                arrival = datetime.fromtimestamp(ts / 1000, tz=timezone.utc)
             out.append(
                 RawMessage(
-                    stream=stream,
+                    stream=topic.removeprefix(self.topic_prefix),
                     payload=msg.value() if msg.value() is not None else b"",
                     source=f"kafka:{topic}/{msg.partition()}@{msg.offset()}",
-                    arrival_time=arrival,
                 )
             )
         return out

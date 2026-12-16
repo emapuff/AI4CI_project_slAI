@@ -1,8 +1,9 @@
 """Parquet storage for raw event logs (the "lake").
 
-Layout, one folder per stream, partitioned by the UTC date of ``event_time``::
+Layout, one folder per table, partitioned by the UTC date of one time column
+(``ingest_time`` by default, so a late record lands in the day it arrived)::
 
-    <LAKE_URI>/<stream>/event_date=YYYY-MM-DD/part-<write id>-<n>.parquet
+    <LAKE_URI>/<table>/date=YYYY-MM-DD/part-<write id>-<n>.parquet
 
 ``LAKE_URI`` is a local folder by default (``data/lake``, git-ignored; relative
 paths start at the repo root). Any URI pyarrow understands also works, for
@@ -28,7 +29,7 @@ import pyarrow.fs as pafs
 
 from infra.settings import REPO_ROOT, load_settings
 
-PARTITION_COLUMN = "event_date"
+PARTITION_COLUMN = "date"
 PARTITION_SCHEMA = pa.schema([(PARTITION_COLUMN, pa.string())])
 _PARTITIONING = ds.partitioning(PARTITION_SCHEMA, flavor="hive")
 
@@ -48,21 +49,22 @@ def write_records(
     stream: str,
     records: Iterable[Mapping[str, Any]],
     *,
+    partition_by: str = "ingest_time",
     schema: pa.Schema | None = None,
     lake_uri: str | None = None,
 ) -> int:
     """Append records to ``stream`` and return how many were written.
 
-    Every record needs an ``event_time`` (ISO 8601 string or ``datetime``).
+    Every record needs the ``partition_by`` time (ISO 8601 string or ``datetime``).
     Records may have different keys: missing values are stored as null.
     """
     _check_stream_name(stream)
     rows = []
     for rec in records:
         row = dict(rec)
-        if row.get("event_time") is None:
-            raise ValueError(f"record without event_time: {rec!r}")
-        row[PARTITION_COLUMN] = _event_date(row["event_time"])
+        if row.get(partition_by) is None:
+            raise ValueError(f"record without {partition_by}: {rec!r}")
+        row[PARTITION_COLUMN] = _utc_date(row[partition_by])
         rows.append(row)
     if not rows:
         return 0
@@ -100,7 +102,7 @@ def read_stream(
     columns: list[str] | None = None,
     lake_uri: str | None = None,
 ) -> pa.Table:
-    """Read a stream, optionally only the event dates from ``start_date`` to ``end_date`` (inclusive).
+    """Read a stream, optionally only the dates from ``start_date`` to ``end_date`` (inclusive).
 
     Raises ``FileNotFoundError`` if nothing was ever written to the stream.
     """
@@ -147,21 +149,21 @@ def _check_stream_name(stream: str) -> None:
         raise ValueError(f"invalid stream name: {stream!r}")
 
 
-def _event_date(value: Any) -> str:
-    """UTC date (YYYY-MM-DD) of an event_time."""
+def _utc_date(value: Any) -> str:
+    """UTC date (YYYY-MM-DD) of a timestamp."""
     if isinstance(value, datetime):
         if value.tzinfo is not None:
             value = value.astimezone(timezone.utc)
         return value.date().isoformat()
     if isinstance(value, str):
         parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
-        return _event_date(parsed)
-    raise ValueError(f"event_time must be an ISO 8601 string or datetime, got {value!r}")
+        return _utc_date(parsed)
+    raise ValueError(f"time must be an ISO 8601 string or datetime, got {value!r}")
 
 
 def _date_str(value: date | str) -> str:
     if isinstance(value, datetime):
-        return _event_date(value)
+        return _utc_date(value)
     if isinstance(value, date):
         return value.isoformat()
     return date.fromisoformat(value).isoformat()

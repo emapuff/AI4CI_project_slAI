@@ -8,6 +8,7 @@ from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
+from ingestion.contracts import STREAMS
 from ingestion.sinks.kafka import produce_with_retry
 from ingestion.sources import JsonlSource
 
@@ -22,10 +23,11 @@ def publish_jsonl(
     producer: Any = None,
     should_stop: Callable[[], bool] | None = None,
 ) -> dict[str, int]:
-    """Publish JSONL lines to ``topic_prefix + stream`` in merged arrival order.
+    """Publish the lines of both live streams to ``topic_prefix + stream`` in arrival order.
 
-    Key = card_id (None if unparsable), value = the original line, Kafka
-    timestamp = estimated simulated arrival time. Returns counts per topic.
+    Key = card_id (None if unparsable), value = the original line. Returns counts per topic.
+    The Kafka timestamp stays the wall clock: with simulated times the broker's retention
+    could delete the messages at once. The simulated arrival is in the record itself.
     """
     if producer is None:
         from confluent_kafka import Producer
@@ -38,7 +40,7 @@ def publish_jsonl(
             errors.append(str(err))
 
     counts: dict[str, int] = {}
-    source = JsonlSource(paths)
+    source = JsonlSource(paths, streams=STREAMS)
     try:
         for message in source.iter_lines():
             line = message.payload if isinstance(message.payload, str) else str(message.payload)
@@ -50,8 +52,6 @@ def publish_jsonl(
             kwargs: dict[str, Any] = {"value": line, "on_delivery": on_delivery}
             if isinstance(card_id, str):
                 kwargs["key"] = card_id
-            if message.arrival_time is not None:
-                kwargs["timestamp"] = int(message.arrival_time.timestamp() * 1000)
             topic = topic_prefix + message.stream
             produce_with_retry(producer, topic, should_stop=should_stop, **kwargs)
             counts[topic] = counts.get(topic, 0) + 1
