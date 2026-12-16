@@ -15,7 +15,7 @@ ML models to assess risk, and executes binding decisions (`ALLOW` / `CHALLENGE_O
 - [Architecture diagram](docs/fraud_detection_pipeline.drawio)
 - [Data sources](docs/Data%20Sources%20-%20updated.docx)
 - [Weekly timeline](docs/timetable%20-%20updated.docx)
-
+- [Progress Tracker](docs/AI4CI_Project_Tracker.xlsx)
 ---
 
 ## Team
