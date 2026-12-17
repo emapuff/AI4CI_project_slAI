@@ -30,7 +30,8 @@ simulator (Week 1)
                              |          v
                              |    [Anca] offline ETL --> training table --> model (Week 3)
                              |
-                             '--> [Clementina] online processor: per-card state, live features
+                             '--> events.validated (merged by ingest_seq, keyed by card_id)
+                                        --> [Clementina] per-card state, live features
                                         --> scoring and routing (Week 3)
 ```
 
@@ -320,6 +321,15 @@ CREATE INDEX ON labels (event_id);
 The timetable asks for per-card state, joining both streams per card in sliding windows, and
 tolerating late and out-of-order records. `etl/features.py` contains this as `FeatureBuilder`:
 per-card state, windows on `event_time`, late records counted from when they arrive.
+
+For the Redpanda path, ingestion publishes accepted transaction and context events together to
+`events.validated`. Records are sorted by the shared `ingest_seq` and keyed by `card_id`, so both
+streams for a card are delivered in one partition in source arrival order. The payload retains the
+original `stream` field; the processor can pass each record directly to `FeatureBuilder.process`.
+The Kafka source buffers records across polls and releases them only when all preceding sequence
+numbers are present. It checkpoints the last sink-flushed sequence in PostgreSQL before committing
+Kafka offsets; an unresolved gap or a record without a usable sequence blocks offset commits rather
+than silently changing arrival order.
 
 Suggestion, your call:
 

@@ -1,4 +1,9 @@
-"""Publishes validated events to the ``*.validated`` topics (at-least-once)."""
+"""Publishes both validated live streams to one ordered topic (at-least-once).
+
+Records are sorted by the simulator's shared ``ingest_seq`` before publishing.
+The original stream name stays in each payload, and ``card_id`` is the Kafka
+key so context and transaction events for a card share a partition.
+"""
 
 from __future__ import annotations
 
@@ -7,7 +12,7 @@ import logging
 from collections.abc import Callable, Sequence
 from typing import Any
 
-from ingestion.contracts import STREAM_LABELS, VALIDATED_TOPICS, ValidEvent, to_json_safe
+from ingestion.contracts import STREAM_LABELS, VALIDATED_TOPIC, ValidEvent, to_json_safe
 
 logger = logging.getLogger(__name__)
 
@@ -57,11 +62,12 @@ def require_topics(bootstrap_servers: str, topics: Sequence[str], admin: Any = N
 
 
 class ValidatedTopicSink:
-    """Event sink producing to ``topic_prefix + VALIDATED_TOPICS[stream]``, keyed by card_id.
+    """Event sink producing all live streams to ``topic_prefix + VALIDATED_TOPIC``.
 
     The message is the normalized record in the simulator's own layout (``stream`` plus its fields), so
     a consumer can pass it to ``etl.features.FeatureBuilder`` as it is. Labels are not published.
-    At-least-once: consumers must deduplicate by event_id.
+    Records are ordered by ``ingest_seq``; consumers must still deduplicate by event_id because delivery
+    is at-least-once. A sequence regression across writes is an error, not silently emitted out of order.
     """
 
     def __init__(
@@ -80,24 +86,37 @@ class ValidatedTopicSink:
             producer = Producer({"bootstrap.servers": bootstrap_servers})
         self._producer = producer
         self._errors: list[str] = []
+        self._last_ingest_seq: int | None = None
 
     def _on_delivery(self, err: Any, msg: Any) -> None:
         if err is not None:
             self._errors.append(str(err))
 
     def write(self, events: Sequence[ValidEvent]) -> None:
-        for event in events:
-            if event.stream == STREAM_LABELS:
-                continue
+        live_events = sorted(
+            (event for event in events if event.stream != STREAM_LABELS),
+            key=lambda event: event.data["ingest_seq"],
+        )
+        seqs = [int(event.data["ingest_seq"]) for event in live_events]
+        if seqs and self._last_ingest_seq is not None and seqs[0] <= self._last_ingest_seq:
+            raise RuntimeError(
+                f"validated event order regressed: ingest_seq {seqs[0]} "
+                f"follows {self._last_ingest_seq}"
+            )
+        if any(current <= previous for previous, current in zip(seqs, seqs[1:])):
+            raise RuntimeError("validated events contain duplicate or descending ingest_seq values")
+
+        for event, seq in zip(live_events, seqs):
             value = {"stream": event.stream, **to_json_safe(event.data)}
             produce_with_retry(
                 self._producer,
-                self.topic_prefix + VALIDATED_TOPICS[event.stream],
+                self.topic_prefix + VALIDATED_TOPIC,
                 should_stop=self._should_stop,
                 key=event.card_id,
                 value=json.dumps(value),
                 on_delivery=self._on_delivery,
             )
+            self._last_ingest_seq = seq
         self._producer.poll(0)
 
     def flush(self) -> None:
