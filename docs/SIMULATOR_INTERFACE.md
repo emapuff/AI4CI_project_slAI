@@ -178,7 +178,7 @@ Action set follows the updated team doc (`Project_AI4CI_slAI_team - updated.docx
 
 ## Open questions for the team
 
-1. The updated team doc dropped GPS (stream 2 is VPN/proxy, new device, login anomaly) and replaced ALLOW/CHALLENGE_OTP/FREEZE_CARD with ALLOW/ALERT_USER/CANCEL. The timetable and the tracker still say "GPS pings" and FREEZE_CARD/CHALLENGE_OTP, and the support queue no longer exists in the team doc. The Milestone 2 feedback asks for exactly this to be reconciled. Proposal: the team doc is the source of truth, and we update the timetable and tracker to match. Also, the team doc changes are still unaccepted tracked changes in the .docx. Someone should accept them so the file has one version.
+1. GPS is out of scope; the supported context signals are VPN/proxy, new device, and login anomaly. The timetable has been aligned to the alert-based flow (`ALLOW`, `ALERT_USER`, `CANCEL`); update the matching tracker descriptions and metrics to remove the obsolete freeze, OTP, and support-queue plan. The updated team doc still contains unaccepted tracked changes; accept or reject them so it has one authoritative version.
 2. Does the engine step in fixed time steps (as above), or does it schedule events in a priority queue? Either works for us, as long as `generate()` stays the same.
 3. The team doc now stores everything in PostgreSQL (Parquet is no longer mentioned there, but tracker T08 still says Parquet). Should `ground_truth` be a PostgreSQL table (T06, Ema)? Until decided, the simulator writes it to a local file.
 4. Output sink (section 3.4): which broker does Ema's Docker Compose (T01) use? Until that is set, we write JSON Lines.

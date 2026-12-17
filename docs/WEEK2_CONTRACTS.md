@@ -109,9 +109,9 @@ A label says what a transaction turned out to be, and when that became known.
 | `alert_reply` | `legit` (user confirmed) or `fraud` ("not me") | **Clementina, Week 4** (simulated user) | e.g. `labels.alerts.jsonl` | Minutes after `ALERT_USER` |
 | `alert_timeout` | `uncertain` | **Clementina, Week 4** | same | When the alert timer runs out |
 
-These are the new names for "OTP confirmations and chargebacks" in the timetable (the updated team
-doc replaced OTP and freeze with alerts). Each producer writes its own `labels.*.jsonl` file, and
-the ETL reads all of them, so no producer overwrites another's labels.
+These are the current labels for alert replies and delayed fraud reports. They follow the alert-based
+action flow: there are no separate OTP or card-freeze actions. Each producer writes its own
+`labels.*.jsonl` file, and the ETL reads all of them, so no producer overwrites another's labels.
 
 How the ETL turns labels into a training label, using only labels with `label_time <= as_of`:
 
