@@ -55,8 +55,8 @@ services:
       retries: 30
     restart: unless-stopped
 
-  # One-shot job: creates the stream topics, then exits.
-  # Topics are keyed by card_id, so per-card order is kept across partitions.
+  # One-shot job: creates raw streams and the combined validated topic, then exits.
+  # The validated topic is keyed by card_id to keep each card's two streams together.
   redpanda-init:
     image: docker.redpanda.com/redpandadata/redpanda:v24.2.7
     depends_on:
@@ -65,7 +65,7 @@ services:
     entrypoint: ["/bin/bash", "-c"]
     command:
       - |
-        for t in transactions.raw user.context.events transactions.validated user.context.events.validated; do
+        for t in transactions.raw user.context.events events.validated; do
           rpk topic describe "$$t" -X brokers=redpanda:9092 > /dev/null 2>&1 ||
             rpk topic create "$$t" --partitions 3 -X brokers=redpanda:9092 || exit 1
         done

@@ -1,7 +1,9 @@
-"""Message sources: simulator JSONL files and Kafka topics.
+"""Message sources: simulator JSONL files and raw Kafka topics.
 
 Files are read in arrival order: the records of both streams are merged by
 ``ingest_seq``, and label files come after them (a label needs its transaction).
+The Kafka source buffers across polls and releases only a contiguous
+``ingest_seq`` sequence before validation and publication.
 """
 
 from __future__ import annotations
@@ -9,7 +11,9 @@ from __future__ import annotations
 import heapq
 import json
 import logging
-from collections.abc import Iterator, Sequence
+import time
+from collections import defaultdict
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from fnmatch import fnmatch
 from itertools import islice
 from pathlib import Path
@@ -91,11 +95,34 @@ def _ingest_seq(line: str) -> int:
         seq = json.loads(line).get("ingest_seq")
     except (ValueError, AttributeError, RecursionError):
         return 0
-    return seq if isinstance(seq, int) else 0
+    return seq if isinstance(seq, int) and not isinstance(seq, bool) else 0
+
+
+def _message_ingest_seq(payload: bytes | str | Mapping[str, Any]) -> int | None:
+    """Return a positive sequence, or None when a message cannot be ordered."""
+    try:
+        obj = payload if isinstance(payload, Mapping) else json.loads(
+            payload if isinstance(payload, str) else payload.decode("utf-8")
+        )
+        seq = obj.get("ingest_seq") if isinstance(obj, Mapping) else None
+    except (ValueError, UnicodeDecodeError, AttributeError, TypeError, RecursionError):
+        return None
+    if isinstance(seq, int) and not isinstance(seq, bool) and seq > 0:
+        return seq
+    return None
+
+
+class SequenceOrderError(RuntimeError):
+    """The raw Kafka streams cannot be safely merged in ingest_seq order."""
 
 
 class KafkaSource:
-    """Consumes the raw topics with manual offset commits."""
+    """Consumes both raw topics and releases only contiguous ingest_seq order.
+
+    Messages received ahead of the next expected sequence stay in a bounded
+    buffer. Kafka offsets are committed only when that buffer is empty; a
+    durable checkpoint allows already-flushed prefixes to be skipped on replay.
+    """
 
     def __init__(
         self,
@@ -104,9 +131,32 @@ class KafkaSource:
         topics: Sequence[str] = STREAMS,
         topic_prefix: str = "",
         group_id: str = "slai-ingestion",
+        checkpoint_store: Any = None,
+        max_reorder_buffer: int = 10_000,
+        sequence_gap_timeout: float = 30.0,
+        clock: Callable[[], float] = time.monotonic,
         consumer: Any = None,
     ) -> None:
+        if checkpoint_store is None:
+            raise ValueError("KafkaSource requires a durable sequence checkpoint store")
+        if max_reorder_buffer < 1:
+            raise ValueError("max_reorder_buffer must be >= 1")
+        if sequence_gap_timeout <= 0:
+            raise ValueError("sequence_gap_timeout must be positive")
         self.topic_prefix = topic_prefix
+        self._checkpoint_store = checkpoint_store
+        self._checkpoint_seq = checkpoint_store.load()
+        self._last_released_seq = self._checkpoint_seq
+        self._next_seq = self._checkpoint_seq + 1
+        self._max_reorder_buffer = max_reorder_buffer
+        self._sequence_gap_timeout = sequence_gap_timeout
+        self._clock = clock
+        self._gap_started: float | None = None
+        self._buffered_count = 0
+        self._pending: dict[int, list[RawMessage]] = defaultdict(list)
+        self._duplicates: list[tuple[int, RawMessage]] = []
+        self._blocked_unsequenced = False
+        self._consumed_since_commit = False
         if consumer is None:
             from confluent_kafka import Consumer
 
@@ -122,10 +172,22 @@ class KafkaSource:
         self._consumer = consumer
         self._consumer.subscribe([topic_prefix + t for t in topics])
 
+    @property
+    def has_pending(self) -> bool:
+        """Whether the source is waiting on a sequence gap or malformed record."""
+        return bool(self._pending) or self._blocked_unsequenced
+
     def poll(self, max_messages: int, timeout_s: float) -> list[RawMessage]:
         from confluent_kafka import KafkaError
 
+        if self._blocked_unsequenced:
+            raise SequenceOrderError(
+                "a raw Kafka record has no usable ingest_seq; it was sent to the DLQ, "
+                "but ingestion is paused because its position cannot be established"
+            )
+
         out: list[RawMessage] = []
+        unsequenced: RawMessage | None = None
         for msg in self._consumer.consume(max_messages, timeout_s):
             err = msg.error()
             if err is not None:
@@ -140,14 +202,83 @@ class KafkaSource:
                     source=f"kafka:{topic}/{msg.partition()}@{msg.offset()}",
                 )
             )
-        return out
+            self._consumed_since_commit = True
+            if _message_ingest_seq(out[-1].payload) is None:
+                unsequenced = out[-1]
+
+        if unsequenced is not None:
+            self._blocked_unsequenced = True
+            logger.error("unsequenced raw record blocks ordered ingestion: %s", unsequenced.source)
+            return [unsequenced]
+
+        for message in out:
+            seq = _message_ingest_seq(message.payload)
+            if seq is None:
+                continue
+            if seq <= self._checkpoint_seq:
+                continue  # already flushed before the last durable checkpoint
+            if seq < self._next_seq:
+                self._duplicates.append((seq, message))
+                continue
+            self._pending[seq].append(message)
+            self._buffered_count += 1
+            if self._buffered_count > self._max_reorder_buffer:
+                raise SequenceOrderError(
+                    f"ingest_seq gap at {self._next_seq} exceeded the "
+                    f"{self._max_reorder_buffer}-record reorder buffer"
+                )
+
+        ready: list[tuple[int, RawMessage]] = self._duplicates
+        self._duplicates = []
+        while self._next_seq in self._pending:
+            current_seq = self._next_seq
+            current = self._pending.pop(current_seq)
+            self._buffered_count -= len(current)
+            ready.extend((current_seq, message) for message in current)
+            self._last_released_seq = current_seq
+            self._next_seq += 1
+
+        self._refresh_gap_timer()
+        if self._gap_started is not None and self._clock() - self._gap_started >= self._sequence_gap_timeout:
+            raise SequenceOrderError(
+                f"timed out waiting for ingest_seq {self._next_seq}; "
+                f"{self._buffered_count} later records are buffered and their offsets remain uncommitted"
+            )
+        return [message for _, message in sorted(ready, key=lambda item: item[0])]
+
+    def _refresh_gap_timer(self) -> None:
+        if self._pending and self._next_seq not in self._pending:
+            if self._gap_started is None:
+                self._gap_started = self._clock()
+        else:
+            self._gap_started = None
 
     def commit(self) -> None:
-        """Synchronously commit the consumed positions."""
+        """Persist the flushed sequence, then commit Kafka offsets only if no gap remains."""
+        if self._last_released_seq > self._checkpoint_seq:
+            self._checkpoint_store.save(self._last_released_seq)
+            self._checkpoint_seq = self._last_released_seq
+        if self.has_pending:
+            if self._blocked_unsequenced:
+                logger.warning(
+                    "Kafka offsets held because a raw record has no usable ingest_seq; checkpointed through %d",
+                    self._checkpoint_seq,
+                )
+            else:
+                logger.warning(
+                    "Kafka offsets held because ingest_seq %d is missing; checkpointed through %d",
+                    self._next_seq,
+                    self._checkpoint_seq,
+                )
+            return
+        if not self._consumed_since_commit:
+            return
+
         from confluent_kafka import KafkaError, KafkaException
 
         try:
             self._consumer.commit(asynchronous=False)
+            self._consumed_since_commit = False
         except KafkaException as exc:
             if exc.args and exc.args[0].code() == KafkaError._NO_OFFSET:
                 return
@@ -155,3 +286,12 @@ class KafkaSource:
 
     def close(self) -> None:
         self._consumer.close()
+        if self._blocked_unsequenced:
+            raise SequenceOrderError(
+                "source closed after an unsequenced record; Kafka offsets were not committed"
+            )
+        if self._pending:
+            raise SequenceOrderError(
+                f"source closed with {self._buffered_count} records waiting for ingest_seq "
+                f"{self._next_seq}; Kafka offsets were not committed"
+            )

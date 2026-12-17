@@ -33,11 +33,9 @@ STREAMS: tuple[str, ...] = (STREAM_TRANSACTIONS, STREAM_CONTEXT)
 # Everything ingestion accepts. Labels arrive later, as files (labels*.jsonl).
 ALL_STREAMS: tuple[str, ...] = (*STREAMS, STREAM_LABELS)
 
-# Validated, normalized events for the online stream processor (T09), keyed by card_id.
-VALIDATED_TOPICS: dict[str, str] = {
-    STREAM_TRANSACTIONS: "transactions.validated",
-    STREAM_CONTEXT: "user.context.events.validated",
-}
+# One merged, validated topic for the online stream processor (T09), keyed by card_id.
+# The payload retains its original stream name so FeatureBuilder can route the event.
+VALIDATED_TOPIC = "events.validated"
 
 # Keys of ValidEvent.data, in storage column order.
 FIELDS_BY_STREAM: dict[str, tuple[str, ...]] = {

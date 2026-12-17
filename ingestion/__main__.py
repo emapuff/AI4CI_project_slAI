@@ -60,7 +60,11 @@ def run_loop(
             pipeline.process(messages)
             dirty = True
             last_message = clock()
-        elif stop_when_idle is not None and clock() - last_message >= stop_when_idle:
+        elif (
+            stop_when_idle is not None
+            and not getattr(source, "has_pending", False)
+            and clock() - last_message >= stop_when_idle
+        ):
             break
         if dirty and clock() - last_checkpoint >= checkpoint_seconds:
             pipeline.checkpoint()
@@ -107,14 +111,14 @@ def _use_topics(args: argparse.Namespace, *, topics_default: bool) -> bool:
 def check_topics(args: argparse.Namespace, *, raw: bool, validated: bool) -> None:
     """Fail fast when needed topics are missing (the broker would auto-create them with 1 partition)."""
     from infra.settings import load_settings
-    from ingestion.contracts import VALIDATED_TOPICS
+    from ingestion.contracts import VALIDATED_TOPIC
     from ingestion.sinks.kafka import require_topics
 
     needed = []
     if raw:
         needed += [args.topic_prefix + s for s in STREAMS]
     if validated:
-        needed += [args.topic_prefix + t for t in VALIDATED_TOPICS.values()]
+        needed.append(args.topic_prefix + VALIDATED_TOPIC)
     if needed:
         require_topics(load_settings().kafka_bootstrap_servers, needed)
 
@@ -239,17 +243,28 @@ def cmd_load(args: argparse.Namespace) -> int:
 
 def cmd_run(args: argparse.Namespace) -> int:
     from infra.settings import load_settings
+    from ingestion.order_checkpoint import OrderCheckpointError, PostgresOrderCheckpoint
     from ingestion.sources import KafkaSource
 
+    if args.no_postgres:
+        raise OrderCheckpointError("Kafka run requires PostgreSQL for durable sequence checkpoints")
     check_topics(args, raw=True, validated=_use_topics(args, topics_default=True))
     with ExitStack() as stack:
         should_stop = stack.enter_context(stop_flag())
         pipeline, memory_dlq, _ = build_pipeline(args, topics_default=True, should_stop=should_stop)
         stack.callback(pipeline.close)  # runs last: the source is closed first
+        settings = load_settings()
+        checkpoint_store = PostgresOrderCheckpoint(
+            settings, args.topic_prefix, args.group_id, resume=args.resume
+        )
+        stack.callback(checkpoint_store.close)
         source = KafkaSource(
-            load_settings().kafka_bootstrap_servers,
+            settings.kafka_bootstrap_servers,
             topic_prefix=args.topic_prefix,
             group_id=args.group_id,
+            checkpoint_store=checkpoint_store,
+            max_reorder_buffer=args.max_reorder_buffer,
+            sequence_gap_timeout=args.sequence_gap_timeout,
         )
         stack.callback(source.close)
         run_loop(
@@ -305,6 +320,9 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--checkpoint-seconds", type=float, default=10.0)
     run.add_argument("--stop-when-idle", type=float, default=None, metavar="SECONDS")
     run.add_argument("--group-id", default="slai-ingestion")
+    run.add_argument("--resume", action="store_true", help="resume the checkpointed simulation run")
+    run.add_argument("--max-reorder-buffer", type=int, default=10_000)
+    run.add_argument("--sequence-gap-timeout", type=float, default=30.0, metavar="SECONDS")
     common(run)
     run.set_defaults(func=cmd_run)
 
@@ -319,10 +337,19 @@ def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     from ingestion.sinks.kafka import Interrupted, MissingTopicsError
+    from ingestion.order_checkpoint import OrderCheckpointError
+    from ingestion.sources import SequenceOrderError
 
     try:
         return args.func(args)
-    except (FileNotFoundError, MissingTopicsError, Interrupted) as exc:
+    except (
+        FileNotFoundError,
+        MissingTopicsError,
+        Interrupted,
+        OrderCheckpointError,
+        SequenceOrderError,
+        ValueError,
+    ) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 1
 
