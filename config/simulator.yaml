@@ -86,3 +86,12 @@ costs:                        # proposal, to agree with the team
   wrong_cancel_eur: 25.0      # legit payment cancelled after a missed alert
   legit_miss_alert_prob: 0.10 # share of real users who miss an alert
   # missed fraud costs the transaction amount
+
+# Week 4: LLM agent for medium-band payments (agent/, T18).
+agent:
+  history_hours: 24     # card history sent with every case
+  context_hours: 24     # account events sent with every case
+  max_items: 20         # newest items per list, keeps the prompt short
+  max_tool_rounds: 1    # extra LLM round the agent may spend on tool calls
+  # llm: endpoint not chosen yet (university GPU platform or local Ollama,
+  # both OpenAI-compatible). Without it, decisions come from the fallback cost rule.
