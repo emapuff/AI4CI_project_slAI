@@ -78,7 +78,12 @@ class AgentRequest:
 
         Only FEATURE_NAMES are copied: a replayed ETL row also holds label,
         label_time and is_fraud, which the agent must never see.
+        If the feature row carries ids, they must match the payment, so a join
+        mistake cannot pair a payment with another payment's evidence.
         """
+        for key in ("event_id", "card_id"):
+            if features.get(key) not in (None, "") and features[key] != payment.get(key):
+                raise ValueError(f"feature row {key} {features[key]!r} does not match payment {payment.get(key)!r}")
         return cls(
             event_id=payment["event_id"],
             card_id=payment["card_id"],
