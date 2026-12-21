@@ -93,5 +93,15 @@ agent:
   context_hours: 24     # account events sent with every case
   max_items: 20         # newest items per list, keeps the prompt short
   max_tool_rounds: 1    # extra LLM round the agent may spend on tool calls
-  # llm: endpoint not chosen yet (university GPU platform or local Ollama,
-  # both OpenAI-compatible). Without it, decisions come from the fallback cost rule.
+  # Any OpenAI-compatible chat endpoint (university platform, Ollama, vLLM).
+  # With no base_url/model, decisions come from the fallback cost rule.
+  llm:
+    base_url: https://www.cs.ubbcluj.ro/apps/llmhub/v1   # UBB LLM Hub; SLAI_LLM_BASE_URL overrides
+    model: qwen3.8-flash-next   # or deepseek-v4.1-flash-kotys; SLAI_LLM_MODEL overrides
+    api_key_env: LLMHUB_API_KEY  # name of the variable; the key itself only in env / .env
+    timeout_s: 120
+    temperature: 0
+    max_tokens: 4096    # reasoning models think before answering, keep room
+    response_format: json_schema    # json_schema | json_object | none (auto-dropped if refused)
+    max_retries: 2      # on timeouts, 429 and 5xx
+    extra_body: {}      # extra request fields, e.g. {reasoning_effort: low} for gpt-oss

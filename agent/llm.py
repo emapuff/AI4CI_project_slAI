@@ -1,11 +1,12 @@
-"""What the agent needs from an LLM, without choosing one yet.
+"""What the agent needs from an LLM, independent of which one.
 
-The real client (university GPU platform or a local Ollama, both
-OpenAI-compatible) is added once we know how to reach the server. It only has
-to implement ``LLMClient.chat``. Until then:
+Implementations of ``LLMClient.chat``:
 
-- ``ScriptedLLM`` replays fixed replies, for tests;
-- the agent runs without an LLM by using the fallback rule (``agent.fallback``).
+- ``agent.openai_client.OpenAICompatibleLLM``: the real one, for any
+  OpenAI-compatible endpoint (university GPU platform, Ollama, vLLM);
+- ``ScriptedLLM`` replays fixed replies, for tests.
+
+With no LLM configured, the agent uses the fallback rule (``agent.fallback``).
 """
 
 from __future__ import annotations

@@ -9,6 +9,7 @@ stored records through LocalTools.
 from __future__ import annotations
 
 import json
+import random
 from collections import Counter
 from pathlib import Path
 from typing import Any
@@ -81,6 +82,27 @@ def summarize(decisions: list[AgentDecision], requests: list[AgentRequest],
             "cost_if_all_allowed_eur": round(sum(amount[d.event_id] for d in fraud), 2),
         })
     return out
+
+
+def sample_cases(requests: list[AgentRequest], truth: dict[str, bool] | None, n: int,
+                 seed: int = 7) -> list[AgentRequest]:
+    """``n`` requests at random, keeping the share of fraud cases, in arrival order.
+
+    The labels only choose which cases are evaluated; the agent never sees them.
+    The same seed gives the same cases, so every model is run on the same sample.
+    """
+    if n >= len(requests):
+        return list(requests)
+    rng = random.Random(seed)
+    groups: dict[object, list[AgentRequest]] = {}
+    for r in requests:
+        groups.setdefault(None if truth is None else truth.get(r.event_id), []).append(r)
+    picked: list[AgentRequest] = []
+    for key in sorted(groups, key=str):
+        g = groups[key]
+        picked += rng.sample(g, min(len(g), max(1, round(n * len(g) / len(requests)))))
+    order = {r.event_id: i for i, r in enumerate(requests)}
+    return sorted(rng.sample(picked, min(n, len(picked))), key=lambda r: order[r.event_id])
 
 
 def load_truth(source: str | Path) -> dict[str, bool] | None:
