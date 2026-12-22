@@ -305,3 +305,15 @@ def test_replay_on_the_reference_run():
     # the three payments the thief made right after it are not visible
     seen = tools.get_user_history(req.card_id, req.score_time, req.ingest_seq, 24)
     assert {"txn_0b833001", "txn_f6166c72", "txn_e8d933f9"}.isdisjoint(h.event_id for h in seen)
+
+
+def test_sample_keeps_the_fraud_share_and_is_repeatable():
+    from agent.replay import sample_cases
+    reqs = [request(pay=payment(eid=f"txn_{i:03d}", seq=i)) for i in range(100)]
+    truth = {f"txn_{i:03d}": i % 5 == 0 for i in range(100)}          # 20% fraud
+    a = sample_cases(reqs, truth, 25, seed=7)
+    assert len(a) == 25 and sum(truth[r.event_id] for r in a) == 5
+    assert [r.event_id for r in a] == sorted(r.event_id for r in a)    # arrival order kept
+    assert a == sample_cases(reqs, truth, 25, seed=7)
+    assert a != sample_cases(reqs, truth, 25, seed=8)
+
