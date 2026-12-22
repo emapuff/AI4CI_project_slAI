@@ -65,7 +65,7 @@ services:
     entrypoint: ["/bin/bash", "-c"]
     command:
       - |
-        for t in transactions.raw user.context.events events.validated; do
+        for t in transactions.raw user.context.events events.validated user.alerts agent.requests; do
           rpk topic describe "$$t" -X brokers=redpanda:9092 > /dev/null 2>&1 ||
             rpk topic create "$$t" --partitions 3 -X brokers=redpanda:9092 || exit 1
         done
