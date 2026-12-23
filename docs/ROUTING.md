@@ -6,7 +6,7 @@ The router reads `events.validated`, scores every payment with the current model
 |---|---|---|
 | low | the payment is allowed | `ALLOW`, `decided_by = router` |
 | high | the user is asked to confirm: message on `user.alerts` | `ALERT_USER`, `decided_by = router` |
-| medium | the agent decides: message on `agent.requests` | none from the router; the agent writes its own |
+| medium | the agent decides: message on `agent.requests` | none from the router; the action API stores the agent's decision ([CLOSED_LOOP.md](CLOSED_LOOP.md)) |
 
 The bands come from the model (`models/xgb_vN/meta.json`), not from this code. The features come from
 `etl.features.FeatureBuilder`, so a payment gets exactly the score it has in the offline ETL.

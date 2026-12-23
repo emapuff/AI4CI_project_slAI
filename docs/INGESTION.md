@@ -52,6 +52,10 @@ Useful flags: `--no-postgres` (not supported by Kafka `run`), `--no-parquet`, `-
 `--checkpoint-seconds` (default 10), `--max-reorder-buffer` (default 10,000), and
 `--sequence-gap-timeout` (default 30 seconds).
 
+`run --poll-seconds` is how long one poll waits to fill its batch: use 0.01 for a live run, where each record
+must pass at once, and keep the default (1.0) for bulk, where 0.01 can overflow the reorder buffer before every
+partition is read.
+
 **One database and one lake per simulation run.** `event_id` and `ingest_seq` start over in every run, so
 records of a second run are rejected (`ingest_seq ... already belongs to ...`). For the benchmark runs:
 

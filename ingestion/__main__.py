@@ -273,6 +273,7 @@ def cmd_run(args: argparse.Namespace) -> int:
             should_stop=should_stop,
             checkpoint_seconds=args.checkpoint_seconds,
             stop_when_idle=args.stop_when_idle,
+            poll_timeout=args.poll_seconds,
         )
     print(f"run: {format_totals(pipeline.totals)}")
     if memory_dlq is not None:
@@ -319,6 +320,7 @@ def build_parser() -> argparse.ArgumentParser:
     run = sub.add_parser("run", help="consume the raw Kafka topics")
     run.add_argument("--checkpoint-seconds", type=float, default=10.0)
     run.add_argument("--stop-when-idle", type=float, default=None, metavar="SECONDS")
+    run.add_argument("--poll-seconds", type=float, default=1.0, metavar="SECONDS")
     run.add_argument("--group-id", default="slai-ingestion")
     run.add_argument("--resume", action="store_true", help="resume the checkpointed simulation run")
     run.add_argument("--max-reorder-buffer", type=int, default=10_000)
