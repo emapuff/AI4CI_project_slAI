@@ -86,6 +86,7 @@ class LiveSimulation:
         self._errors: list[str] = []
         self._sent = {STREAM_TRANSACTIONS: 0, STREAM_CONTEXT: 0}  # records of each sink already published
         self._decisions: Counter[tuple[str, str]] = Counter()
+        self._persisted_alerts: set[str] = set()
         self._waited = 0.0
 
     def run(self) -> dict[str, Path]:
@@ -95,6 +96,7 @@ class LiveSimulation:
             self._check_stop()
             self._apply_replies(clock.now)
             self._engine.step()
+            self._persist_alert_artifacts()
             self._deliver()
             if clock.now >= next_log:
                 next_log += LOG_EVERY
@@ -105,6 +107,7 @@ class LiveSimulation:
         self._flush()
         self._apply_replies(datetime.max.replace(tzinfo=timezone.utc))  # every accepted answer
         self._engine.finalize_alerts()
+        self._persist_alert_artifacts()
         return self._engine.write_jsonl_sinks()
 
     def summary(self) -> str:
@@ -201,8 +204,30 @@ class LiveSimulation:
                         reason=reason,
                         at=reply.at,
                     ),
-                    persist=False,
                 )
+        self._persist_alert_artifacts()
+
+    def _persist_alert_artifacts(self) -> None:
+        labels = {
+            "confirmed": ("legit", "alert_reply"),
+            "cancelled": ("fraud", "alert_reply"),
+            "uncertain": ("uncertain", "alert_timeout"),
+        }
+        for alert in self._engine.resolved_alerts():
+            if alert.event_id in self._persisted_alerts or alert.resolved_at is None:
+                continue
+            label, source = labels[alert.outcome]
+            ticket = self._engine.support_ticket_for_alert(alert.event_id)
+            self._book.persist_alert_outcome(
+                event_id=alert.event_id,
+                card_id=alert.card_id,
+                user_id=alert.user_id,
+                label=label,
+                label_source=source,
+                label_time=alert.resolved_at,
+                penalty_cost=float(ticket["penalty_eur"]) if ticket is not None else None,
+            )
+            self._persisted_alerts.add(alert.event_id)
 
     def _on_delivery(self, err: Any, msg: Any) -> None:
         if err is not None:

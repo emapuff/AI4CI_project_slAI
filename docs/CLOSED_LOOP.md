@@ -154,9 +154,10 @@ Replies are scheduled 2–30 simulated seconds after the alert from a dedicated 
 For this first version, the simulated user confirms a legitimate payment (`ALLOW`) and denies a fraudulent
 payment (`CANCEL`). `ALLOW` resolves the alert as `confirmed`; `CANCEL` resolves it as `cancelled` and stops
 only that active attack. An unanswered alert resolves as `uncertain` at the configured timeout (300 seconds
-by default). Replies are held in memory, not added to PostgreSQL; every alert is written to
-`alert_outcomes.jsonl` and the ETL-compatible `labels.alerts.jsonl`. A wrongly cancelled legitimate payment
-also appears in `support_tickets.jsonl`.
+by default). Replies are applied in memory and also stored in PostgreSQL's existing `decisions` and `labels`
+tables; no schema migration is needed. Every alert is written to `alert_outcomes.jsonl` and the ETL-compatible
+`labels.alerts.jsonl`. A wrongly cancelled legitimate payment is inserted into `support_tickets` and written
+to `support_tickets.jsonl`.
 
 ## Limits
 

@@ -1,8 +1,8 @@
-"""Which payments are decided, and how: API decisions plus in-memory T20 replies.
+"""Which payments are decided, and how: API decisions plus simulated T20 replies.
 
 A payment has one first decision and, if that was ALERT_USER, one answer (user reply or timeout).
-Everything here runs under one lock. API actions are stored before they count, so a failed insert
-leaves the payment undecided; simulated T20 replies can be held in memory only.
+Everything here runs under one lock. Actions are stored before they count, so a failed insert leaves
+the payment undecided. Resolved alert labels and wrong-cancellation tickets use the same connection.
 """
 
 from __future__ import annotations
@@ -34,6 +34,16 @@ _ROUTER_ALLOWED = (
 _INSERT = (
     "INSERT INTO decisions (event_id, decided_at, action, decided_by, route, risk_score, model_version, reason,"
     " latency_ms) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)"
+)
+_INSERT_ALERT_LABEL = (
+    "INSERT INTO labels (label_id, event_id, card_id, label, label_source, label_time)"
+    " VALUES (%s, %s, %s, %s, %s, %s) ON CONFLICT (label_id) DO NOTHING"
+)
+_INSERT_SUPPORT_TICKET = (
+    "INSERT INTO support_tickets (event_id, user_id, card_id, reason, opened_at, penalty_cost, note)"
+    " SELECT %s, %s, %s, 'legit_payment_cancelled', %s, %s, %s"
+    " WHERE NOT EXISTS (SELECT 1 FROM support_tickets"
+    " WHERE event_id = %s AND reason = 'legit_payment_cancelled')"
 )
 _STORED = (
     "SELECT t.event_id, d.action FROM transactions_raw t LEFT JOIN decisions d"
@@ -160,8 +170,8 @@ class DecisionBook:
 
     # -- API threads, and later T20 -------------------------------------------
 
-    def submit(self, action: str, body: DecisionBody, *, persist: bool = True) -> str:
-        """Accept a decision, optionally keeping an internal simulated reply out of PostgreSQL."""
+    def submit(self, action: str, body: DecisionBody) -> str:
+        """Store and count one decision: "accepted", or "repeated" if the same action is already there."""
         sender, event_id = body.decided_by, body.event_id
         if action not in _ALLOWED[sender]:
             raise ValueError(f"{sender} may send {' or '.join(_ALLOWED[sender])}, not {action!r}")
@@ -181,10 +191,11 @@ class DecisionBook:
             if answer:
                 self._check_answer(event_id, body.at)
             details = (None, None, None) if answer else (body.route, body.risk_score, body.model_version)
-            if sender != "router" and persist:  # the router has stored its own row
+            if sender != "router":  # the router has stored its own row
                 latency = None if answer else body.latency_ms
                 self._connection.execute(
-                    _INSERT, [event_id, utc_now(), action, sender, *details, body.reason, latency]
+                    _INSERT,
+                    [event_id, body.at if answer else utc_now(), action, sender, *details, body.reason, latency],
                 )
             # Only now, after the insert, does the decision count.
             if answer:
@@ -194,6 +205,37 @@ class DecisionBook:
                 self._first[event_id] = (action, sender)
                 self._open.discard(event_id)
         return "accepted"
+
+    def persist_alert_outcome(
+        self,
+        *,
+        event_id: str,
+        card_id: str,
+        user_id: str,
+        label: str,
+        label_source: str,
+        label_time: datetime,
+        penalty_cost: float | None = None,
+    ) -> None:
+        """Persist a resolved alert label and, when needed, its wrong-cancellation ticket."""
+        with self._lock:
+            self._connection.execute(
+                _INSERT_ALERT_LABEL,
+                [f"alert_{event_id}", event_id, card_id, label, label_source, label_time],
+            )
+            if penalty_cost is not None:
+                self._connection.execute(
+                    _INSERT_SUPPORT_TICKET,
+                    [
+                        event_id,
+                        user_id,
+                        card_id,
+                        label_time,
+                        penalty_cost,
+                        "A legitimate payment was cancelled after an alert reply.",
+                        event_id,
+                    ],
+                )
 
     # -- with the lock held ---------------------------------------------------
 

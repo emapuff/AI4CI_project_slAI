@@ -111,7 +111,9 @@ A label says what a transaction turned out to be, and when that became known.
 
 These are the new names for "OTP confirmations and chargebacks" in the timetable (the updated team
 doc replaced OTP and freeze with alerts). Each producer writes its own `labels.*.jsonl` file, and
-the ETL reads all of them, so no producer overwrites another's labels.
+the ETL reads all of them, so no producer overwrites another's labels. T20 also stores alert replies
+in the existing `decisions` table, resolved alert labels in `labels`, and wrong-cancellation tickets
+in `support_tickets`; the JSONL outputs remain available for ETL.
 
 How the ETL turns labels into a training label, using only labels with `label_time <= as_of`:
 

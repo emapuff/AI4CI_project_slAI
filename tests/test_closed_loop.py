@@ -72,6 +72,8 @@ class FakeConnection:
         self.stored = set()  # payments ingestion has stored
         self.router = {}  # event_id -> action of the router's row
         self.rows = []
+        self.labels = []
+        self.support_tickets = []
         self.rejected = []
 
     def execute(self, query, params=None):
@@ -79,6 +81,12 @@ class FakeConnection:
             rows = [(e,) for e in params[0] if self.router.get(e) == "ALLOW"]
         elif query.startswith("INSERT INTO decisions"):
             self.rows.append(params)
+            rows = []
+        elif query.startswith("INSERT INTO labels"):
+            self.labels.append(params)
+            rows = []
+        elif query.startswith("INSERT INTO support_tickets"):
+            self.support_tickets.append(params)
             rows = []
         elif "FROM transactions_raw t" in query:
             rows = [(e, self.router.get(e)) for e in params[0] if e in self.stored]
@@ -288,7 +296,7 @@ def test_cancels_stop_the_attacks(tmp_path):
     assert frauds(first) < frauds(offline)
 
 
-def test_simulated_user_replies_are_saved_without_database_inserts(tmp_path):
+def test_simulated_user_replies_are_saved_and_persisted(tmp_path):
     connection = FakeConnection()
     feedback = UserFeedbackSimulator(
         seed=7, no_response_probability=0, response_delay_seconds=(2, 2)
@@ -315,7 +323,8 @@ def test_simulated_user_replies_are_saved_without_database_inserts(tmp_path):
         for alert, row in zip(alerts, labels)
     )
     assert any(responder == "user_reply" for _, _, responder, _ in calls)
-    assert connection.rows == []
+    assert connection.rows and all(row[3] == "user_reply" for row in connection.rows)
+    assert len(connection.labels) == len(alerts)
     assert files["support_tickets"].decode() == ""
 
 
@@ -323,11 +332,13 @@ def test_missed_user_alerts_resolve_uncertain_at_timeout(tmp_path):
     feedback = UserFeedbackSimulator(
         seed=7, no_response_probability=1, response_delay_seconds=(2, 2)
     )
+    connection = FakeConnection()
     files, calls, _, _ = live(
         tmp_path / "out",
         1,
         policy=lambda _: "high",
         user_feedback=feedback,
+        connection=connection,
         minutes=0.5,
         fraud_rate=0.2,
     )
@@ -336,6 +347,7 @@ def test_missed_user_alerts_resolve_uncertain_at_timeout(tmp_path):
     assert all(row["outcome"] == "uncertain" for row in alerts)
     assert all(row["resolved_by"] == "alert_timeout" for row in alerts)
     assert not any(responder == "user_reply" for _, _, responder, _ in calls)
+    assert all(row[3] == "uncertain" and row[4] == "alert_timeout" for row in connection.labels)
 
 
 class FakeEngine:
@@ -368,6 +380,12 @@ class FakeEngine:
 
     def finalize_alerts(self):
         pass
+
+    def resolved_alerts(self):
+        return []
+
+    def support_ticket_for_alert(self, event_id):
+        return None
 
 
 def test_a_step_without_a_payment_does_not_wait(tmp_path):
@@ -478,7 +496,8 @@ def payment(event_id, seq, at="2026-12-14T00:00:10.000Z"):
 
 
 def test_replies_apply_in_time_and_arrival_order_and_not_too_late():
-    book = DecisionBook(FakeConnection(), PREFIX)
+    connection = FakeConnection()
+    book = DecisionBook(connection, PREFIX)
     book.expect([payment("a", 1), payment("b", 2), payment("c", 3)])
     for event_id in "abc":
         book.submit("ALERT_USER", DecisionBody(**decision(event_id)))
@@ -490,6 +509,10 @@ def test_replies_apply_in_time_and_arrival_order_and_not_too_late():
     with pytest.raises(DecisionConflict, match="must be after"):
         reply("a", 10)
     assert [reply("c", 20), reply("b", 20), reply("a", 30)] == ["accepted"] * 3
+    answer_rows = [row for row in connection.rows if row[3] == "user_reply"]
+    assert [row[1] for row in answer_rows] == [
+        datetime(2026, 12, 14, 0, 0, second, tzinfo=timezone.utc) for second in (20, 20, 30)
+    ]
     now = datetime(2026, 12, 14, 0, 0, 20, tzinfo=timezone.utc)  # exactly the time of two of them
     assert [r.event_id for r in book.due_replies(now)] == ["b", "c"]
     assert reply("b", 40) == "repeated"  # still the same answer after it was applied
@@ -498,6 +521,32 @@ def test_replies_apply_in_time_and_arrival_order_and_not_too_late():
     with pytest.raises(DecisionConflict, match="already at 2026-12-14T00:00:20.000Z"):
         reply("d", 20)
     assert [r.event_id for r in book.due_replies(now + timedelta(days=1))] == ["a"]
+
+
+def test_alert_labels_and_false_cancellation_tickets_are_persisted():
+    connection = FakeConnection()
+    book = DecisionBook(connection, PREFIX)
+    label_time = datetime(2026, 12, 14, 0, 0, 20, tzinfo=timezone.utc)
+
+    book.persist_alert_outcome(
+        event_id="a",
+        card_id="card_a",
+        user_id="user_a",
+        label="fraud",
+        label_source="alert_reply",
+        label_time=label_time,
+        penalty_cost=25.0,
+    )
+
+    assert connection.labels == [
+        ["alert_a", "a", "card_a", "fraud", "alert_reply", label_time]
+    ]
+    assert connection.support_tickets == [
+        [
+            "a", "user_a", "card_a", label_time, 25.0,
+            "A legitimate payment was cancelled after an alert reply.", "a",
+        ]
+    ]
 
 
 def test_equal_decisions_during_a_slow_insert_are_counted_once():

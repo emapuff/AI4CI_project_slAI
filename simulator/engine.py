@@ -442,6 +442,12 @@ class SimulationEngine:
             raise ValueError(f"no active alert for simulated user response: {event_id}")
         return alert
 
+    def resolved_alerts(self) -> list[PendingAlert]:
+        return [alert for alert in self._pending_alerts.values() if alert.outcome is not None]
+
+    def support_ticket_for_alert(self, event_id: str) -> dict[str, Any] | None:
+        return next((ticket for ticket in self._support_tickets if ticket["event_id"] == event_id), None)
+
     def finalize_alerts(self) -> None:
         """Resolve alerts that would time out after the final transaction step."""
         unresolved = [alert.expires_at for alert in self._pending_alerts.values() if alert.outcome is None]
