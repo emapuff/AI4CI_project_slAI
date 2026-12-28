@@ -23,6 +23,7 @@ def cmd_simulate(args: argparse.Namespace) -> int:
     from closed_loop.api import create_app, serve
     from closed_loop.decisions import DecisionBook
     from closed_loop.simulate import LiveSimulation, require_new_run
+    from closed_loop.user_feedback import UserFeedbackSimulator
     from infra.migrate import apply_migrations
     from infra.postgres import connect
     from ingestion.contracts import STREAMS
@@ -48,6 +49,9 @@ def cmd_simulate(args: argparse.Namespace) -> int:
             context_generator=context_generate,
             output_dir=args.output,
         )
+        user_feedback = UserFeedbackSimulator.from_config(
+            cfg, seed=int((cfg.get("engine") or {}).get("seed", 42))
+        )
         producer = Producer(
             {"bootstrap.servers": servers, "enable.idempotence": True, "broker.address.family": "v4"}
         )
@@ -55,7 +59,8 @@ def cmd_simulate(args: argparse.Namespace) -> int:
         with serve(create_app(book), args.port) as port:
             logger.info("action API on http://127.0.0.1:%d (try it at /docs)", port)
             simulation = LiveSimulation(
-                engine, book, producer, topic_prefix=args.topic_prefix, should_stop=should_stop
+                engine, book, producer, topic_prefix=args.topic_prefix, should_stop=should_stop,
+                user_feedback=user_feedback,
             )
             paths = simulation.run()
     print(f"simulate: {simulation.summary()}")

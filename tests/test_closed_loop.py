@@ -26,6 +26,7 @@ from confluent_kafka import Producer
 from closed_loop.api import create_app, serve
 from closed_loop.decisions import DecisionBody, DecisionBook, DecisionConflict
 from closed_loop.simulate import LiveSimulation, LoopError, require_new_run
+from closed_loop.user_feedback import UserFeedbackSimulator
 from infra.postgres import connect
 from infra.settings import REPO_ROOT
 from ingestion.contracts import STREAMS, iso_ms
@@ -190,10 +191,10 @@ def payment_lines(files):
     return [json.loads(line) for line in files["transactions"].decode().splitlines()]
 
 
-def live(out, seed, policy=mixed, on_apply=None, **engine_args):
+def live(out, seed, policy=mixed, on_apply=None, user_feedback=None, connection=None, **engine_args):
     """A whole live run; returns (files, apply_decision calls, producer, simulation)."""
     engine = make_engine(out, **engine_args)
-    connection = FakeConnection()
+    connection = connection or FakeConnection()
     book = DecisionBook(connection, PREFIX)
     calls = []
     with serve(create_app(book), 0) as port:
@@ -211,7 +212,9 @@ def live(out, seed, policy=mixed, on_apply=None, **engine_args):
                 on_apply(url, engine, event_id, action, now)
 
         engine.apply_decision = spy
-        simulation = LiveSimulation(engine, book, producer, topic_prefix=PREFIX, stall_seconds=20)
+        simulation = LiveSimulation(
+            engine, book, producer, topic_prefix=PREFIX, stall_seconds=20, user_feedback=user_feedback
+        )
         files = read(simulation.run())
         decider.close()
     return files, calls, producer, simulation
@@ -229,7 +232,9 @@ def test_timing_changes_nothing_and_every_step_is_waited_for(tmp_path, offline):
     first, first_calls, producer, simulation = live(tmp_path / "a", 1, late_fraction=0.5)
     second, second_calls, _, _ = live(tmp_path / "b", 2, late_fraction=0.5)
     assert first_calls == second_calls
-    assert first == second == offline
+    core = lambda files: {key: files[key] for key in ("transactions", "context", "ground_truth")}
+    assert core(first) == core(second) == core(offline)
+    assert first["alert_outcomes"] == second["alert_outcomes"]
 
     payments = payment_lines(first)
     assert max(sum(p["ingest_time"] == q["ingest_time"] for q in payments) for p in payments) > 1
@@ -272,14 +277,65 @@ def test_cancels_stop_the_attacks(tmp_path):
 
     first, first_calls = run(tmp_path / "a", 1)
     second, second_calls = run(tmp_path / "b", 2)
-    assert first == second and first_calls == second_calls
+    core = lambda files: {key: files[key] for key in ("transactions", "context", "ground_truth")}
+    assert core(first) == core(second) and first_calls == second_calls
     offline = read(make_engine(tmp_path / "offline", minutes=1.5, fraud_rate=0.2).run())
-    assert first != offline
+    assert core(first) != core(offline)
 
     def frauds(files):
         return sum(json.loads(line)["is_fraud"] for line in files["ground_truth"].decode().splitlines())
 
     assert frauds(first) < frauds(offline)
+
+
+def test_simulated_user_replies_are_saved_without_database_inserts(tmp_path):
+    connection = FakeConnection()
+    feedback = UserFeedbackSimulator(
+        seed=7, no_response_probability=0, response_delay_seconds=(2, 2)
+    )
+    files, calls, _, _ = live(
+        tmp_path / "out",
+        1,
+        policy=lambda _: "high",
+        user_feedback=feedback,
+        connection=connection,
+        minutes=1.5,
+        fraud_rate=0.2,
+    )
+    alerts = [json.loads(line) for line in files["alert_outcomes"].decode().splitlines()]
+    assert {row["outcome"] for row in alerts} >= {"confirmed", "cancelled"}
+    assert all(
+        row["outcome"] == ("cancelled" if row["is_fraud"] else "confirmed")
+        for row in alerts
+    )
+    labels = [json.loads(line) for line in files["alert_labels"].decode().splitlines()]
+    assert {row["label_source"] for row in labels} == {"alert_reply"}
+    assert all(
+        row["label"] == ("fraud" if alert["is_fraud"] else "legit")
+        for alert, row in zip(alerts, labels)
+    )
+    assert any(responder == "user_reply" for _, _, responder, _ in calls)
+    assert connection.rows == []
+    assert files["support_tickets"].decode() == ""
+
+
+def test_missed_user_alerts_resolve_uncertain_at_timeout(tmp_path):
+    feedback = UserFeedbackSimulator(
+        seed=7, no_response_probability=1, response_delay_seconds=(2, 2)
+    )
+    files, calls, _, _ = live(
+        tmp_path / "out",
+        1,
+        policy=lambda _: "high",
+        user_feedback=feedback,
+        minutes=0.5,
+        fraud_rate=0.2,
+    )
+    alerts = [json.loads(line) for line in files["alert_outcomes"].decode().splitlines()]
+    assert alerts
+    assert all(row["outcome"] == "uncertain" for row in alerts)
+    assert all(row["resolved_by"] == "alert_timeout" for row in alerts)
+    assert not any(responder == "user_reply" for _, _, responder, _ in calls)
 
 
 class FakeEngine:
@@ -309,6 +365,9 @@ class FakeEngine:
     def write_jsonl_sinks(self):
         self.out.mkdir()
         return {}
+
+    def finalize_alerts(self):
+        pass
 
 
 def test_a_step_without_a_payment_does_not_wait(tmp_path):

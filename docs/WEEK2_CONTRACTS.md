@@ -106,7 +106,7 @@ A label says what a transaction turned out to be, and when that became known.
 | `label_source` | `label` | Who produces it | File | When |
 |---|---|---|---|---|
 | `fraud_report` | `fraud` | `simulator/labels.py` (Anca, this branch) | `labels.fraud_report.jsonl` | 1 hour to 30 days later (median 3 days). One report covers a whole attack. 85% of attacks are reported. |
-| `alert_reply` | `legit` (user confirmed) or `fraud` ("not me") | **Clementina, Week 4** (simulated user) | e.g. `labels.alerts.jsonl` | Minutes after `ALERT_USER` |
+| `alert_reply` | `legit` (user confirmed) or `fraud` ("not me") | **Clementina, Week 4** (simulated user) | `labels.alerts.jsonl` | 2–30 simulated seconds after `ALERT_USER` (configurable) |
 | `alert_timeout` | `uncertain` | **Clementina, Week 4** | same | When the alert timer runs out |
 
 These are the new names for "OTP confirmations and chargebacks" in the timetable (the updated team

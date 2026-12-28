@@ -23,7 +23,7 @@ decision, then gives the decisions to its engine and goes on. A CANCEL therefore
 
 | Part | What it does |
 |---|---|
-| `closed_loop simulate` | Runs the simulator and the action API. Writes the three output files at the end. |
+| `closed_loop simulate` | Runs the simulator and action API; writes the streams, ground truth, alert outcomes, alert labels, and support tickets at the end. |
 | `ingestion run` | As before (see [INGESTION.md](INGESTION.md)). |
 | `routing run` | As before (see [ROUTING.md](ROUTING.md)). Low risk is allowed, high risk asks the user, medium goes to the agent. |
 | `mcp_server` | The agent's three read-only tools over PostgreSQL: `score_transaction`, `get_user_history`, `get_location_context`. They only see what had arrived before the payment. |
@@ -144,22 +144,19 @@ docker compose exec postgres dropdb -U slai $run
 Remove-Item -Recurse "out_$run"
 ```
 
-## Until the user simulator (T20) exists
+## T20: simulated user feedback
 
-Every alert reaches the engine, which marks it `uncertain` after 300 simulated seconds. Nobody answers, so
-nothing is cancelled unless somebody sends a CANCEL, and a live run writes the same files as an offline run
-with the same seed. T20 can answer through the same door: while the simulator stands still after an
-`ALERT_USER`, it calls
+After `ALERT_USER`, the in-process user simulator has a 90% response chance and a 10% no-response chance by
+default. These are configurable assumptions, not rates estimated from CIS/e-commerce data: those datasets
+do not contain alert delivery or reply events. The 10% default reuses the existing missed-alert assumption.
+Replies are scheduled 2–30 simulated seconds after the alert from a dedicated seeded random stream.
 
-```python
-book.submit("CANCEL", DecisionBody(event_id=event_id, topic_prefix=book.topic_prefix,
-                                   decided_by="user_reply", reason="not me", at=at))
-```
-
-with `at` a few **seconds** after the payment, drawn from the seed; a later answer cannot stop the attack any
-more. That is one call in `closed_loop/simulate.py`. Storing it, applying it at `at` and stopping the attack
-already work. An answer `ALLOW` is stored too, but the engine ignores it: a confirmed alert still ends as
-`uncertain` until T20 marks it `confirmed`.
+For this first version, the simulated user confirms a legitimate payment (`ALLOW`) and denies a fraudulent
+payment (`CANCEL`). `ALLOW` resolves the alert as `confirmed`; `CANCEL` resolves it as `cancelled` and stops
+only that active attack. An unanswered alert resolves as `uncertain` at the configured timeout (300 seconds
+by default). Replies are held in memory, not added to PostgreSQL; every alert is written to
+`alert_outcomes.jsonl` and the ETL-compatible `labels.alerts.jsonl`. A wrongly cancelled legitimate payment
+also appears in `support_tickets.jsonl`.
 
 ## Limits
 

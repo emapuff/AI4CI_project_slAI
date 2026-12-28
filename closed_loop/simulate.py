@@ -17,7 +17,8 @@ from typing import Any
 
 from confluent_kafka import Consumer, TopicPartition
 
-from closed_loop.decisions import DecisionBook
+from closed_loop.decisions import DecisionBody, DecisionBook
+from closed_loop.user_feedback import UserFeedbackSimulator
 from infra.settings import Settings
 from ingestion.contracts import STREAM_CONTEXT, STREAM_TRANSACTIONS, STREAMS, iso_ms
 from ingestion.sinks.kafka import Interrupted, produce_with_retry
@@ -72,6 +73,7 @@ class LiveSimulation:
         topic_prefix: str,
         stall_seconds: float = 900.0,
         should_stop: Callable[[], bool] = lambda: False,
+        user_feedback: UserFeedbackSimulator | None = None,
     ) -> None:
         self._engine = engine
         self._book = book
@@ -80,6 +82,7 @@ class LiveSimulation:
         # The slowest legitimate decision (2 LLM calls with all retries) takes about 730 s.
         self._stall_seconds = stall_seconds
         self._should_stop = should_stop
+        self._user_feedback = user_feedback
         self._errors: list[str] = []
         self._sent = {STREAM_TRANSACTIONS: 0, STREAM_CONTEXT: 0}  # records of each sink already published
         self._decisions: Counter[tuple[str, str]] = Counter()
@@ -101,6 +104,7 @@ class LiveSimulation:
         self._deliver()
         self._flush()
         self._apply_replies(datetime.max.replace(tzinfo=timezone.utc))  # every accepted answer
+        self._engine.finalize_alerts()
         return self._engine.write_jsonl_sinks()
 
     def summary(self) -> str:
@@ -175,6 +179,30 @@ class LiveSimulation:
     def _apply(self, event_id: str, action: str, decided_by: str, now: datetime) -> None:
         self._engine.apply_decision(event_id, action, responder=decided_by, now=now)
         self._decisions[decided_by, action] += 1
+        if action == "ALERT_USER" and self._user_feedback is not None:
+            alert = self._engine.pending_alert_for_feedback(event_id)
+            reply = self._user_feedback.reply(
+                is_fraud=alert.is_fraud,
+                alert_at=alert.created_at,
+                expires_at=alert.expires_at,
+            )
+            if reply is not None:
+                reason = (
+                    "simulated cardholder confirms payment"
+                    if reply.action == "ALLOW"
+                    else "simulated cardholder does not recognize payment"
+                )
+                self._book.submit(
+                    reply.action,
+                    DecisionBody(
+                        event_id=event_id,
+                        topic_prefix=self._prefix,
+                        decided_by="user_reply",
+                        reason=reason,
+                        at=reply.at,
+                    ),
+                    persist=False,
+                )
 
     def _on_delivery(self, err: Any, msg: Any) -> None:
         if err is not None:

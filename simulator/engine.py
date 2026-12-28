@@ -85,6 +85,9 @@ class SimulationEngine:
     _truth_sink: list[dict[str, Any]] = field(
         default_factory=list, init=False
     )
+    _support_tickets: list[dict[str, Any]] = field(
+        default_factory=list, init=False
+    )
 
     def __post_init__(self) -> None:
         self._init_child_rngs()
@@ -261,6 +264,8 @@ class SimulationEngine:
         for alert in self._pending_alerts.values():
             if alert.outcome is None and utc_now >= alert.expires_at:
                 alert.outcome = "uncertain"
+                alert.resolved_at = alert.expires_at
+                alert.resolved_by = "alert_timeout"
 
     def step(self) -> dict[str, int]:
         """Execute one fixed time step in required generator order."""
@@ -350,7 +355,27 @@ class SimulationEngine:
         truth = self._truth_by_event_id.get(event_id)
         card = self.cards.get(truth.card_id) if truth else None
 
+        alert = self._pending_alerts.get(event_id)
+        if (
+            action in ("ALLOW", "CANCEL")
+            and alert is not None
+            and alert.outcome is None
+            and decision_time >= alert.expires_at
+        ):
+            self._expire_alerts(decision_time)
+            return {
+                "event_id": event_id,
+                "action": action,
+                "status": "alert_timed_out",
+                "outcome": "uncertain",
+            }
+
         if action == "ALLOW":
+            if alert is not None and alert.outcome is None:
+                alert.outcome = "confirmed"
+                alert.resolved_at = decision_time
+                alert.response_action = "ALLOW"
+                alert.resolved_by = responder or "user_reply"
             return {"event_id": event_id, "action": action, "status": "allowed"}
 
         if action == "ALERT_USER":
@@ -378,8 +403,22 @@ class SimulationEngine:
 
         if action == "CANCEL":
             outcome: AlertOutcome = "cancelled"
-            if event_id in self._pending_alerts:
-                self._pending_alerts[event_id].outcome = "cancelled"
+            if alert is not None and alert.outcome is None:
+                alert.outcome = "cancelled"
+                alert.resolved_at = decision_time
+                alert.response_action = "CANCEL"
+                alert.resolved_by = responder or "user_reply"
+                if not alert.is_fraud:
+                    costs = self.config.get("costs") or {}
+                    self._support_tickets.append(
+                        {
+                            "event_id": event_id,
+                            "card_id": alert.card_id,
+                            "user_id": alert.user_id,
+                            "created_at": format_utc_iso_ms(decision_time),
+                            "penalty_eur": float(costs.get("wrong_cancel_eur", 25.0)),
+                        }
+                    )
 
             if truth and truth.is_fraud and truth.attack_id and truth.scenario:
                 handler = self.scenarios.get(truth.scenario)
@@ -396,12 +435,28 @@ class SimulationEngine:
 
         raise ValueError(f"Unsupported decision action: {action}")
 
+    def pending_alert_for_feedback(self, event_id: str) -> PendingAlert:
+        """Return the active alert to the in-process user simulator, not to the agent."""
+        alert = self._pending_alerts.get(event_id)
+        if alert is None or alert.outcome is not None:
+            raise ValueError(f"no active alert for simulated user response: {event_id}")
+        return alert
+
+    def finalize_alerts(self) -> None:
+        """Resolve alerts that would time out after the final transaction step."""
+        unresolved = [alert.expires_at for alert in self._pending_alerts.values() if alert.outcome is None]
+        if unresolved:
+            self._expire_alerts(max(unresolved))
+
     def write_jsonl_sinks(self) -> dict[str, Path]:
-        """Write buffered stream and ground-truth records to local JSONL files."""
+        """Write buffered streams, ground truth, alert outcomes, and tickets to JSONL."""
         self.output_dir.mkdir(parents=True, exist_ok=True)
         txn_path = self.output_dir / "transactions.raw.jsonl"
         ctx_path = self.output_dir / "user.context.events.jsonl"
         truth_path = self.output_dir / "ground_truth.jsonl"
+        alerts_path = self.output_dir / "alert_outcomes.jsonl"
+        alert_labels_path = self.output_dir / "labels.alerts.jsonl"
+        tickets_path = self.output_dir / "support_tickets.jsonl"
 
         with txn_path.open("w", encoding="utf-8") as f:
             for row in self._transactions_sink:
@@ -415,10 +470,58 @@ class SimulationEngine:
             for row in self._truth_sink:
                 f.write(json.dumps(row) + "\n")
 
+        with alerts_path.open("w", encoding="utf-8") as f:
+            for alert in sorted(self._pending_alerts.values(), key=lambda item: (item.created_at, item.event_id)):
+                row = {
+                    "event_id": alert.event_id,
+                    "card_id": alert.card_id,
+                    "user_id": alert.user_id,
+                    "is_fraud": alert.is_fraud,
+                    "scenario": alert.scenario,
+                    "attack_id": alert.attack_id,
+                    "alert_at": format_utc_iso_ms(alert.created_at),
+                    "expires_at": format_utc_iso_ms(alert.expires_at),
+                    "resolved_at": format_utc_iso_ms(alert.resolved_at) if alert.resolved_at else None,
+                    "outcome": alert.outcome,
+                    "response_action": alert.response_action,
+                    "resolved_by": alert.resolved_by,
+                }
+                f.write(json.dumps(row) + "\n")
+
+        with alert_labels_path.open("w", encoding="utf-8") as f:
+            for alert in sorted(self._pending_alerts.values(), key=lambda item: (item.created_at, item.event_id)):
+                if alert.outcome is None or alert.resolved_at is None:
+                    continue
+                label, source = {
+                    "confirmed": ("legit", "alert_reply"),
+                    "cancelled": ("fraud", "alert_reply"),
+                    "uncertain": ("uncertain", "alert_timeout"),
+                }[alert.outcome]
+                f.write(
+                    json.dumps(
+                        {
+                            "label_id": f"alert_{alert.event_id}",
+                            "event_id": alert.event_id,
+                            "card_id": alert.card_id,
+                            "label": label,
+                            "label_source": source,
+                            "label_time": format_utc_iso_ms(alert.resolved_at),
+                        }
+                    )
+                    + "\n"
+                )
+
+        with tickets_path.open("w", encoding="utf-8") as f:
+            for row in self._support_tickets:
+                f.write(json.dumps(row) + "\n")
+
         return {
             "transactions": txn_path,
             "context": ctx_path,
             "ground_truth": truth_path,
+            "alert_outcomes": alerts_path,
+            "alert_labels": alert_labels_path,
+            "support_tickets": tickets_path,
         }
 
     def run(self) -> dict[str, Path]:

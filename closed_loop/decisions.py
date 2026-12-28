@@ -1,8 +1,8 @@
-"""Which payments are decided, and how: the memory behind the action API, and its rows in ``decisions``.
+"""Which payments are decided, and how: API decisions plus in-memory T20 replies.
 
 A payment has one first decision and, if that was ALERT_USER, one answer (user reply or timeout).
-Everything here runs under one lock, and a row is stored before the decision counts, so that memory
-and table never differ: a failed insert leaves the payment undecided.
+Everything here runs under one lock. API actions are stored before they count, so a failed insert
+leaves the payment undecided; simulated T20 replies can be held in memory only.
 """
 
 from __future__ import annotations
@@ -160,8 +160,8 @@ class DecisionBook:
 
     # -- API threads, and later T20 -------------------------------------------
 
-    def submit(self, action: str, body: DecisionBody) -> str:
-        """Store and count one decision: "accepted", or "repeated" if the same action is already there."""
+    def submit(self, action: str, body: DecisionBody, *, persist: bool = True) -> str:
+        """Accept a decision, optionally keeping an internal simulated reply out of PostgreSQL."""
         sender, event_id = body.decided_by, body.event_id
         if action not in _ALLOWED[sender]:
             raise ValueError(f"{sender} may send {' or '.join(_ALLOWED[sender])}, not {action!r}")
@@ -181,7 +181,7 @@ class DecisionBook:
             if answer:
                 self._check_answer(event_id, body.at)
             details = (None, None, None) if answer else (body.route, body.risk_score, body.model_version)
-            if sender != "router":  # the router has stored its own row
+            if sender != "router" and persist:  # the router has stored its own row
                 latency = None if answer else body.latency_ms
                 self._connection.execute(
                     _INSERT, [event_id, utc_now(), action, sender, *details, body.reason, latency]

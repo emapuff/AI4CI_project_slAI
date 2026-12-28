@@ -119,7 +119,7 @@ Records that are not valid JSON get `bad_type`; an unknown stream gets `bad_valu
 | `dead_letter_events` | rejected records (`received_at` is wall-clock time) | ingestion |
 | `ingestion_order_checkpoints` | last sink-flushed `ingest_seq` per topic prefix | Kafka ingestion |
 | `decisions` | every ALLOW / ALERT_USER / CANCEL: who decided, route, score, latency | T16, T18, T24 |
-| `support_tickets` | legitimate payments that were wrongly cancelled, with a penalty cost | T20 |
+| `support_tickets` | reserved for durable ticket storage; T20 currently writes wrong-cancellation tickets to `support_tickets.jsonl` | T20 |
 | `support_queue_log` (view) | one row per ticket opened or resolved, with the queue length | T22, T28 |
 
 `tests/test_db_schema.py` builds the tables from the SQL in WEEK2_CONTRACTS.md and fails if ours differ.
