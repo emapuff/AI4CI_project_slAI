@@ -13,6 +13,7 @@ python -m ml.train --table out_week3/training.csv
 | `metrics.py` | PR-AUC, threshold and recall at a fixed FPR (with the production comparator `score >= threshold`), re-weighting to ~0.1% fraud |
 | `baseline.py` | T12: score >= threshold -> `ALERT_USER`, else `ALLOW`; threshold with the lowest cost on the calibration split |
 | `score.py` | `Scorer.load()`, `score(row) -> 0-100`, `risk_band`, `baseline_decision` |
+| `retrain.py` | T25: retrain on a finished run, switch only to a better model |
 
 **What the score means.** Class weighting makes the raw model output too high, so it is
 calibrated (Platt scaling) on the calibration split, re-weighted to `model.target_fraud_rate`
@@ -121,3 +122,41 @@ Reading the results:
   (about 15% of attacks are unreported in the simulator, so it can be larger elsewhere).
 - The model relies mostly on burst features (`seconds_since_last_txn`, `txn_count_10m`), which
   the simulated attacks produce. Adaptive attackers (Week 4) will test this.
+
+## Retraining (T25)
+
+```
+python -m simulator.labels --input RUN_DIR      # fraud reports, days to weeks later; needs the run's config
+python -m ml.retrain --input RUN_DIR
+```
+
+`RUN_DIR` is the `--output` of a finished `closed_loop simulate` (it has the replies and timeouts of T20 in
+`labels.alerts.jsonl`) or of an offline run.
+
+1. **ETL**: replies and fraud reports become labels. A timeout stays `uncertain` and is left out.
+2. **Train** on the first 40% of the run plus the tables of the current model. The next 10% stops the training, 20% set
+   the calibration and thresholds, and the newest 30% are the test (`model.retraining.split`).
+3. **Compare** the new and the current model on that test part, which neither was trained on, with the cost of the T12
+   baseline at the real fraud rate.
+4. **Switch** `models/CURRENT` only if the new model passes the gates of `model.acceptance` and is cheaper in at least 80%
+   of 1,000 resamples of the test cards (`model.retraining.min_confidence`).
+
+The new model is always kept in `models/xgb_vN/`, with the comparison in `retrain.json`. To go back, write the old number
+into `models/CURRENT`. Git ignores new models: use `git add -f` to share one.
+
+Programs that are running keep the model they loaded. After a switch, restart the router, the MCP server and the worker
+together, between runs: the worker stops if its model is not the router's.
+
+**Checked** on three closed-loop runs (seeds 301-303, 14 hours, 10,000 cardholders, 6% fraud; the fallback rule instead of the
+LLM). Retrained on one run with three training seeds, and judged on the two other runs:
+
+| Split of the new run | Switches | of them to a model that was not better on the other runs |
+|---|---|---|
+| 60/15/10/15, as in the first training | 6 of 9 | 3 |
+| **40/10/20/30** | 4 of 9 | 0 |
+
+The rule is careful: the 5 models it refused were better too. One run has few attacks, so a small test part can prefer a worse
+model by luck. The split was chosen on these three runs, so new runs may do a little worse.
+
+The live run has 0.1% fraud, too little to retrain on: the gates need 20 fraudulent test payments. Raise
+`fraud_scenarios.fraud_rate` for a run that is meant for training.
