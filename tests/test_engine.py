@@ -1,12 +1,14 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+import json
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
 import numpy as np
 
 from simulator.engine import ScenarioHandler, SimulationEngine
+from simulator.models import TruthRecord
 from simulator.transactions import make_transaction
 
 
@@ -129,7 +131,77 @@ def test_engine_alert_timeout_marks_uncertain(tmp_path: Path) -> None:
   for _ in range(6):
     engine.step()
 
-  assert engine._pending_alerts[first_txn_id].outcome == "uncertain"
+  alert = engine._pending_alerts[first_txn_id]
+  assert alert.outcome == "uncertain"
+  assert alert.resolved_at == alert.expires_at
+  assert alert.resolved_by == "alert_timeout"
+  engine.finalize_alerts()
+  paths = engine.write_jsonl_sinks()
+  label = json.loads(paths["alert_labels"].read_text("utf-8").strip())
+  assert (label["label"], label["label_source"]) == ("uncertain", "alert_timeout")
+
+
+def test_timeout_opens_a_ticket_only_for_a_legitimate_payment(tmp_path: Path) -> None:
+    engine = SimulationEngine.from_config(config=_base_config(), output_dir=tmp_path)
+    card = next(iter(engine.cards.values()))
+    for event_id, is_fraud in (("legit", False), ("fraud", True)):
+        engine._truth_by_event_id[event_id] = TruthRecord(event_id=event_id, card_id=card.card_id, is_fraud=is_fraud)
+        engine.apply_decision(event_id, "ALERT_USER", now=engine.clock.now)
+    engine.finalize_alerts()
+    engine.finalize_alerts()
+    assert {alert.outcome for alert in engine.resolved_alerts()} == {"uncertain"}
+    assert [(t["event_id"], t["reason"], t["penalty_eur"]) for t in engine._support_tickets] == [
+        ("legit", "alert_timeout", 25.0)
+    ]
+
+
+def test_wrong_cancel_ticket_is_written_to_files(tmp_path: Path) -> None:
+    cfg = _base_config(duration_hours=10 / 3600)
+    cfg["transactions"]["rate_multiplier"] = 50000.0
+    engine = SimulationEngine.from_config(config=cfg, output_dir=tmp_path)
+    engine.step()
+    event_id = engine._transactions_sink[0]["event_id"]
+    alert_at = engine.clock.now
+
+    engine.apply_decision(event_id, "ALERT_USER", now=alert_at)
+    engine.apply_decision(event_id, "CANCEL", responder="user_reply", now=alert_at + timedelta(seconds=1))
+    alert = engine._pending_alerts[event_id]
+    assert alert.outcome == "cancelled"
+    assert len(engine._support_tickets) == 1
+    assert engine._support_tickets[0]["penalty_eur"] == 25.0
+
+    paths = engine.write_jsonl_sinks()
+    alert_row = json.loads(paths["alert_outcomes"].read_text("utf-8").strip())
+    ticket_row = json.loads(paths["support_tickets"].read_text("utf-8").strip())
+    label_row = json.loads(paths["alert_labels"].read_text("utf-8").strip())
+    assert alert_row["outcome"] == "cancelled"
+    assert ticket_row["event_id"] == event_id
+    assert (label_row["label"], label_row["label_source"]) == ("fraud", "alert_reply")
+
+
+def test_cancel_at_timeout_is_too_late_and_the_timeout_cancels(tmp_path: Path) -> None:
+    engine = SimulationEngine.from_config(config=_base_config(), output_dir=tmp_path)
+    card = next(iter(engine.cards.values()))
+    event_id = "fraud_after_timeout"
+    engine._truth_by_event_id[event_id] = TruthRecord(
+        event_id=event_id, card_id=card.card_id, is_fraud=True,
+        scenario="card_testing", attack_id="attack_1",
+    )
+    blocked = []
+    engine.scenarios["card_testing"] = ScenarioHandler(
+        generate=lambda *args: [], on_blocked=lambda attack_id, at: blocked.append((attack_id, at))
+    )
+    alert_at = engine.clock.now
+    engine.apply_decision(event_id, "ALERT_USER", now=alert_at)
+    alert = engine._pending_alerts[event_id]
+
+    result = engine.apply_decision(
+        event_id, "CANCEL", responder="user_reply", now=alert.expires_at
+    )
+
+    assert result["status"] == "alert_timed_out"
+    assert alert.outcome == "uncertain"
+    assert blocked == [("attack_1", alert.expires_at)]  # once, by the timeout
 
 def test_engine_reproducible_with_same_seed(tmp_path: Path) -> None:
     cfg = _base_config(duration_hours=5 / 3600)

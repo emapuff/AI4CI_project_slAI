@@ -23,7 +23,7 @@ decision, then gives the decisions to its engine and goes on. A CANCEL therefore
 
 | Part | What it does |
 |---|---|
-| `closed_loop simulate` | Runs the simulator and the action API. Writes the three output files at the end. |
+| `closed_loop simulate` | Runs the simulator and action API; writes the streams, ground truth, alert outcomes, alert labels, and support tickets at the end. |
 | `ingestion run` | As before (see [INGESTION.md](INGESTION.md)). |
 | `routing run` | As before (see [ROUTING.md](ROUTING.md)). Low risk is allowed, high risk asks the user, medium goes to the agent. |
 | `mcp_server` | The agent's three read-only tools over PostgreSQL: `score_transaction`, `get_user_history`, `get_location_context`. They only see what had arrived before the payment. |
@@ -99,15 +99,16 @@ A payment has one decision and, if that was `ALERT_USER`, one answer. The first 
 ### Example: the user says "that was not me"
 
 This only shows how to make the call. An attack lasts seconds of simulated time, so only an answer within
-seconds of the payment stops one; this one, 15 minutes later, is too late for that. (The 30-minute run above
-has no fraud at all.)
+seconds of the payment stops one; this one, 4 minutes later, is too late for that. (The 30-minute run above
+has no fraud at all.) The simulated users (T20) answer most alerts first, and then the call gets a 409: set
+`user_feedback.no_response_probability` to 1.0 in `config/simulator.yaml` to answer by hand.
 
 While the simulator runs and has made an alert, in another PowerShell window in the repository folder. It takes the newest alert and
-answers 15 simulated minutes after the payment:
+answers 4 simulated minutes after the payment, before the alert expires:
 
 ```powershell
 $run = "demo1"
-$a = docker compose exec -T postgres psql -U slai -d $run -Atc "SELECT json_build_object('event_id', d.event_id, 'at', t.ingest_time + interval '15 minutes') FROM decisions d JOIN transactions_raw t USING (event_id) WHERE d.action = 'ALERT_USER' ORDER BY d.decision_id DESC LIMIT 1" | ConvertFrom-Json
+$a = docker compose exec -T postgres psql -U slai -d $run -Atc "SELECT json_build_object('event_id', d.event_id, 'at', t.ingest_time + interval '4 minutes') FROM decisions d JOIN transactions_raw t USING (event_id) WHERE d.action = 'ALERT_USER' ORDER BY d.decision_id DESC LIMIT 1" | ConvertFrom-Json
 $body = @{event_id = $a.event_id; topic_prefix = "$run."; decided_by = "user_reply"; reason = "not me"; at = $a.at} | ConvertTo-Json
 Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8800/actions/CANCEL -ContentType application/json -Body $body
 ```
@@ -144,22 +145,26 @@ docker compose exec postgres dropdb -U slai $run
 Remove-Item -Recurse "out_$run"
 ```
 
-## Until the user simulator (T20) exists
+## T20: simulated user feedback
 
-Every alert reaches the engine, which marks it `uncertain` after 300 simulated seconds. Nobody answers, so
-nothing is cancelled unless somebody sends a CANCEL, and a live run writes the same files as an offline run
-with the same seed. T20 can answer through the same door: while the simulator stands still after an
-`ALERT_USER`, it calls
+After `ALERT_USER`, the in-process user simulator has a 90% response chance and a 10% no-response chance by
+default. These are configurable assumptions, not rates estimated from CIS/e-commerce data: those datasets
+do not contain alert delivery or reply events. The 10% default reuses the existing missed-alert assumption.
+Replies are scheduled 2–30 simulated seconds after the alert from a dedicated seeded random stream.
 
-```python
-book.submit("CANCEL", DecisionBody(event_id=event_id, topic_prefix=book.topic_prefix,
-                                   decided_by="user_reply", reason="not me", at=at))
-```
+For this first version, the simulated user confirms a legitimate payment (`ALLOW`) and denies a fraudulent
+payment (`CANCEL`). `ALLOW` resolves the alert as `confirmed`; `CANCEL` resolves it as `cancelled` and stops
+only that active attack.
 
-with `at` a few **seconds** after the payment, drawn from the seed; a later answer cannot stop the attack any
-more. That is one call in `closed_loop/simulate.py`. Storing it, applying it at `at` and stopping the attack
-already work. An answer `ALLOW` is stored too, but the engine ignores it: a confirmed alert still ends as
-`uncertain` until T20 marks it `confirmed`.
+An unanswered alert expires at the configured timeout (300 seconds by default). Its payment is then cancelled:
+`decisions` gets a `CANCEL` by `alert_timeout`. The alert and its label stay `uncertain`, because a timeout is not
+proof of fraud. An answer for a later moment changes nothing.
+
+Replies are applied in memory and also stored in PostgreSQL's existing `decisions` and `labels`
+tables; no schema migration is needed. Every alert is written to `alert_outcomes.jsonl` and the ETL-compatible
+`labels.alerts.jsonl`. A wrongly cancelled legitimate payment is inserted into `support_tickets` and written
+to `support_tickets.jsonl`, with the reason `alert_timeout` or `legit_payment_cancelled` (a reply). The simulated
+users never reject their own payment, so all tickets of a normal run come from timeouts.
 
 ## Limits
 

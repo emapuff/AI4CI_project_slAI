@@ -99,12 +99,17 @@ def environment(settings: Settings, tmp_path: Path, llm: FakeLLM) -> dict[str, s
     }
 
 
-def write_config(tmp_path: Path) -> Path:
-    """Six busy minutes: about 290 payments, a few of them medium and high risk."""
+def write_config(tmp_path: Path, *, replies: bool = False) -> Path:
+    """Six busy minutes: about 290 payments, a few of them medium and high risk.
+
+    Without replies no attack is stopped, so a live run has the same payments as an offline run. With replies,
+    40% of the users miss the alert, so that legitimate payments are cancelled too.
+    """
     cfg = load_yaml(REPO_ROOT / "config" / "simulator.yaml")
     cfg["engine"].update(start_time="2026-12-14T18:00:00Z", duration_hours=0.1, n_cardholders=300)
     cfg["transactions"]["rate_multiplier"] = 50.0
     cfg["fraud_scenarios"]["fraud_rate"] = 0.05
+    cfg["user_feedback"]["no_response_probability"] = 0.4 if replies else 1.0
     path = tmp_path / "simulator.yaml"
     path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
     return path
@@ -231,9 +236,11 @@ def offline_agent(directory: Path, llm_env: dict[str, str] | None) -> tuple[dict
 
 
 def stored_decisions(settings: Settings) -> list[tuple]:
+    """The first decision of each payment, without the answers to alerts."""
     with connect(settings) as conn:
         return conn.execute(
             "SELECT event_id, decided_by, action, route, risk_score, model_version, reason FROM decisions"
+            " WHERE decided_by NOT IN ('user_reply', 'alert_timeout')"
         ).fetchall()
 
 
@@ -275,25 +282,30 @@ def test_live_run_matches_the_offline_run(tmp_path: Path, llm: FakeLLM) -> None:
                 assert float(risk_score) == pytest.approx(expected.score, abs=0.006), event_id
 
 
+def kill_and_restart(loop: Loop, settings: Settings) -> None:
+    """Kill everything but the simulator in the middle of the run, and start it again."""
+    procs = loop.procs
+    deadline = time.monotonic() + RUN_SECONDS
+    with connect(settings, autocommit=True) as conn:
+        while conn.execute("SELECT count(*) FROM decisions").fetchone()[0] < 30:
+            procs.check_alive()
+            assert procs.running["simulate"].poll() is None and time.monotonic() < deadline
+            time.sleep(0.05)
+    for name in ("ingestion", "routing", "worker", "mcp_server"):
+        procs.kill(name)
+    assert procs.running["simulate"].poll() is None, "the run ended before anything was killed"
+    loop.start("ingestion", extra=("--resume",))
+    loop.start("routing", "worker", "mcp_server")
+
+
 def test_components_killed_and_restarted_change_nothing(tmp_path: Path, llm: FakeLLM) -> None:
     """Takes about a minute: Kafka waits 45 s before it hands over the partitions of a killed consumer."""
     config = write_config(tmp_path)
-    killed = ("ingestion", "routing", "worker", "mcp_server")
     with temp_database() as settings, temp_topics(TOPICS) as prefix:
         with processes(tmp_path, environment(settings, tmp_path, llm)) as procs:
             loop = Loop(procs, prefix, config, no_llm=True)
             loop.start()
-            deadline = time.monotonic() + RUN_SECONDS
-            with connect(settings, autocommit=True) as conn:
-                while conn.execute("SELECT count(*) FROM decisions").fetchone()[0] < 30:
-                    procs.check_alive()
-                    assert procs.running["simulate"].poll() is None and time.monotonic() < deadline
-                    time.sleep(0.05)
-            for name in killed:
-                procs.kill(name)
-            assert procs.running["simulate"].poll() is None, "the run ended before anything was killed"
-            loop.start("ingestion", extra=("--resume",))
-            loop.start("routing", "worker", "mcp_server")
+            kill_and_restart(loop, settings)
             loop.finish()
             rows = stored_decisions(settings)
 
@@ -305,6 +317,49 @@ def test_components_killed_and_restarted_change_nothing(tmp_path: Path, llm: Fak
     assert sorted(row[0] for row in rows) == sorted(expected)
     assert {row[0]: (row[1], row[2]) for row in rows} == expected
     assert not llm.requests
+
+
+def test_user_replies_stop_attacks_and_survive_restarts(tmp_path: Path, llm: FakeLLM) -> None:
+    """T20 on the real services: the same run twice, the second time with everything killed (about a minute)."""
+    config = write_config(tmp_path, replies=True)
+    outputs = []
+    for restart in (False, True):
+        directory = tmp_path / f"restart_{restart}"
+        directory.mkdir()
+        with temp_database() as settings, temp_topics(TOPICS) as prefix:
+            with processes(directory, environment(settings, directory, llm)) as procs:
+                loop = Loop(procs, prefix, config, no_llm=True)
+                loop.start()
+                if restart:
+                    kill_and_restart(loop, settings)
+                loop.finish()
+                with connect(settings) as conn:
+                    labels = conn.execute("SELECT event_id, label, label_source FROM labels").fetchall()
+                    answers = conn.execute(
+                        "SELECT event_id, action, decided_by FROM decisions"
+                        " WHERE decided_by IN ('user_reply', 'alert_timeout')"
+                    ).fetchall()
+                    tickets = conn.execute("SELECT event_id, reason FROM support_tickets").fetchall()
+        files = {path.name: path.read_bytes() for path in (directory / "live").glob("*.jsonl")}
+        alerts = [json.loads(line) for line in files["alert_outcomes.jsonl"].splitlines()]
+        assert {a["outcome"] for a in alerts} == {"confirmed", "cancelled", "uncertain"}
+        # one answer per alert; without a reply the timeout cancels the payment
+        assert sorted(answers) == sorted(
+            (a["event_id"], a["response_action"] or "CANCEL", a["resolved_by"]) for a in alerts
+        )
+        missed = [(a["event_id"], "alert_timeout") for a in alerts if a["outcome"] == "uncertain" and not a["is_fraud"]]
+        assert missed and sorted(tickets) == sorted(missed)
+        written = [json.loads(line) for line in files["labels.alerts.jsonl"].splitlines()]
+        assert sorted(labels) == sorted((r["event_id"], r["label"], r["label_source"]) for r in written)
+        assert len(written) == len(alerts)
+        outputs.append(files)
+    assert outputs[0] == outputs[1]
+
+    def frauds(truth: bytes) -> int:
+        return sum(json.loads(line)["is_fraud"] for line in truth.splitlines())
+
+    offline = offline_run(config, tmp_path / "offline")
+    assert frauds(outputs[0]["ground_truth.jsonl"]) < frauds((offline / "ground_truth.jsonl").read_bytes())
 
 
 def test_wrong_starts_exit_with_a_message(tmp_path: Path, llm: FakeLLM) -> None:

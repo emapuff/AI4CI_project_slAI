@@ -72,3 +72,6 @@ class PendingAlert:
     created_at: datetime
     expires_at: datetime
     outcome: AlertOutcome | None = None
+    resolved_at: datetime | None = None
+    response_action: Literal["ALLOW", "CANCEL"] | None = None
+    resolved_by: str | None = None

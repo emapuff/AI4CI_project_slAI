@@ -87,6 +87,11 @@ costs:                        # proposal, to agree with the team
   legit_miss_alert_prob: 0.10 # share of real users who miss an alert
   # missed fraud costs the transaction amount
 
+# T20: synthetic replies are assumptions; the source datasets have no alert-response labels.
+user_feedback:
+  no_response_probability: 0.10
+  response_delay_seconds: [2, 30]
+
 # Week 4: LLM agent for medium-band payments (agent/, T18).
 agent:
   history_hours: 24     # card history sent with every case
