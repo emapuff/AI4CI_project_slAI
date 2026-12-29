@@ -99,15 +99,16 @@ A payment has one decision and, if that was `ALERT_USER`, one answer. The first 
 ### Example: the user says "that was not me"
 
 This only shows how to make the call. An attack lasts seconds of simulated time, so only an answer within
-seconds of the payment stops one; this one, 15 minutes later, is too late for that. (The 30-minute run above
-has no fraud at all.)
+seconds of the payment stops one; this one, 4 minutes later, is too late for that. (The 30-minute run above
+has no fraud at all.) The simulated users (T20) answer most alerts first, and then the call gets a 409: set
+`user_feedback.no_response_probability` to 1.0 in `config/simulator.yaml` to answer by hand.
 
 While the simulator runs and has made an alert, in another PowerShell window in the repository folder. It takes the newest alert and
-answers 15 simulated minutes after the payment:
+answers 4 simulated minutes after the payment, before the alert expires:
 
 ```powershell
 $run = "demo1"
-$a = docker compose exec -T postgres psql -U slai -d $run -Atc "SELECT json_build_object('event_id', d.event_id, 'at', t.ingest_time + interval '15 minutes') FROM decisions d JOIN transactions_raw t USING (event_id) WHERE d.action = 'ALERT_USER' ORDER BY d.decision_id DESC LIMIT 1" | ConvertFrom-Json
+$a = docker compose exec -T postgres psql -U slai -d $run -Atc "SELECT json_build_object('event_id', d.event_id, 'at', t.ingest_time + interval '4 minutes') FROM decisions d JOIN transactions_raw t USING (event_id) WHERE d.action = 'ALERT_USER' ORDER BY d.decision_id DESC LIMIT 1" | ConvertFrom-Json
 $body = @{event_id = $a.event_id; topic_prefix = "$run."; decided_by = "user_reply"; reason = "not me"; at = $a.at} | ConvertTo-Json
 Invoke-RestMethod -Method Post -Uri http://127.0.0.1:8800/actions/CANCEL -ContentType application/json -Body $body
 ```
@@ -153,11 +154,17 @@ Replies are scheduled 2–30 simulated seconds after the alert from a dedicated 
 
 For this first version, the simulated user confirms a legitimate payment (`ALLOW`) and denies a fraudulent
 payment (`CANCEL`). `ALLOW` resolves the alert as `confirmed`; `CANCEL` resolves it as `cancelled` and stops
-only that active attack. An unanswered alert resolves as `uncertain` at the configured timeout (300 seconds
-by default). Replies are applied in memory and also stored in PostgreSQL's existing `decisions` and `labels`
+only that active attack.
+
+An unanswered alert expires at the configured timeout (300 seconds by default). Its payment is then cancelled:
+`decisions` gets a `CANCEL` by `alert_timeout`. The alert and its label stay `uncertain`, because a timeout is not
+proof of fraud. An answer for a later moment changes nothing.
+
+Replies are applied in memory and also stored in PostgreSQL's existing `decisions` and `labels`
 tables; no schema migration is needed. Every alert is written to `alert_outcomes.jsonl` and the ETL-compatible
 `labels.alerts.jsonl`. A wrongly cancelled legitimate payment is inserted into `support_tickets` and written
-to `support_tickets.jsonl`.
+to `support_tickets.jsonl`, with the reason `alert_timeout` or `legit_payment_cancelled` (a reply). The simulated
+users never reject their own payment, so all tickets of a normal run come from timeouts.
 
 ## Limits
 

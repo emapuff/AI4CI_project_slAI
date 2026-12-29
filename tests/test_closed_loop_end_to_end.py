@@ -102,14 +102,14 @@ def environment(settings: Settings, tmp_path: Path, llm: FakeLLM) -> dict[str, s
 def write_config(tmp_path: Path, *, replies: bool = False) -> Path:
     """Six busy minutes: about 290 payments, a few of them medium and high risk.
 
-    Without replies nothing is cancelled, so a live run has the same payments as an offline run.
+    Without replies no attack is stopped, so a live run has the same payments as an offline run. With replies,
+    40% of the users miss the alert, so that legitimate payments are cancelled too.
     """
     cfg = load_yaml(REPO_ROOT / "config" / "simulator.yaml")
     cfg["engine"].update(start_time="2026-12-14T18:00:00Z", duration_hours=0.1, n_cardholders=300)
     cfg["transactions"]["rate_multiplier"] = 50.0
     cfg["fraud_scenarios"]["fraud_rate"] = 0.05
-    if not replies:
-        cfg["user_feedback"]["no_response_probability"] = 1.0
+    cfg["user_feedback"]["no_response_probability"] = 0.4 if replies else 1.0
     path = tmp_path / "simulator.yaml"
     path.write_text(yaml.safe_dump(cfg), encoding="utf-8")
     return path
@@ -236,9 +236,11 @@ def offline_agent(directory: Path, llm_env: dict[str, str] | None) -> tuple[dict
 
 
 def stored_decisions(settings: Settings) -> list[tuple]:
+    """The first decision of each payment, without the answers to alerts."""
     with connect(settings) as conn:
         return conn.execute(
             "SELECT event_id, decided_by, action, route, risk_score, model_version, reason FROM decisions"
+            " WHERE decided_by NOT IN ('user_reply', 'alert_timeout')"
         ).fetchall()
 
 
@@ -333,13 +335,20 @@ def test_user_replies_stop_attacks_and_survive_restarts(tmp_path: Path, llm: Fak
                 loop.finish()
                 with connect(settings) as conn:
                     labels = conn.execute("SELECT event_id, label, label_source FROM labels").fetchall()
-                    replies = conn.execute(
-                        "SELECT event_id, action FROM decisions WHERE decided_by = 'user_reply'"
+                    answers = conn.execute(
+                        "SELECT event_id, action, decided_by FROM decisions"
+                        " WHERE decided_by IN ('user_reply', 'alert_timeout')"
                     ).fetchall()
+                    tickets = conn.execute("SELECT event_id, reason FROM support_tickets").fetchall()
         files = {path.name: path.read_bytes() for path in (directory / "live").glob("*.jsonl")}
         alerts = [json.loads(line) for line in files["alert_outcomes.jsonl"].splitlines()]
-        assert {a["outcome"] for a in alerts} >= {"confirmed", "cancelled"}
-        assert sorted(replies) == sorted((a["event_id"], a["response_action"]) for a in alerts if a["response_action"])
+        assert {a["outcome"] for a in alerts} == {"confirmed", "cancelled", "uncertain"}
+        # one answer per alert; without a reply the timeout cancels the payment
+        assert sorted(answers) == sorted(
+            (a["event_id"], a["response_action"] or "CANCEL", a["resolved_by"]) for a in alerts
+        )
+        missed = [(a["event_id"], "alert_timeout") for a in alerts if a["outcome"] == "uncertain" and not a["is_fraud"]]
+        assert missed and sorted(tickets) == sorted(missed)
         written = [json.loads(line) for line in files["labels.alerts.jsonl"].splitlines()]
         assert sorted(labels) == sorted((r["event_id"], r["label"], r["label_source"]) for r in written)
         assert len(written) == len(alerts)

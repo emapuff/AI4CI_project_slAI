@@ -263,9 +263,36 @@ class SimulationEngine:
         utc_now = ensure_utc(now)
         for alert in self._pending_alerts.values():
             if alert.outcome is None and utc_now >= alert.expires_at:
+                # The payment is cancelled, but a timeout proves nothing: the label stays uncertain.
                 alert.outcome = "uncertain"
                 alert.resolved_at = alert.expires_at
                 alert.resolved_by = "alert_timeout"
+                self._open_ticket_if_legit(alert, "alert_timeout")
+                self._stop_attack(alert.event_id, alert.expires_at)
+
+    def _open_ticket_if_legit(self, alert: PendingAlert, reason: str) -> None:
+        """A cancelled legitimate payment becomes a support ticket."""
+        if alert.is_fraud:
+            return
+        costs = self.config.get("costs") or {}
+        self._support_tickets.append(
+            {
+                "event_id": alert.event_id,
+                "card_id": alert.card_id,
+                "user_id": alert.user_id,
+                "reason": reason,
+                "created_at": format_utc_iso_ms(alert.resolved_at),
+                "penalty_eur": float(costs.get("wrong_cancel_eur", 25.0)),
+            }
+        )
+
+    def _stop_attack(self, event_id: str, at: datetime) -> None:
+        """Tell the scenario that a payment was cancelled; nothing happens if its attack is already over."""
+        truth = self._truth_by_event_id.get(event_id)
+        if truth and truth.is_fraud and truth.attack_id and truth.scenario:
+            handler = self.scenarios.get(truth.scenario)
+            if handler and handler.on_blocked is not None:
+                handler.on_blocked(truth.attack_id, at)
 
     def step(self) -> dict[str, int]:
         """Execute one fixed time step in required generator order."""
@@ -408,22 +435,8 @@ class SimulationEngine:
                 alert.resolved_at = decision_time
                 alert.response_action = "CANCEL"
                 alert.resolved_by = responder or "user_reply"
-                if not alert.is_fraud:
-                    costs = self.config.get("costs") or {}
-                    self._support_tickets.append(
-                        {
-                            "event_id": event_id,
-                            "card_id": alert.card_id,
-                            "user_id": alert.user_id,
-                            "created_at": format_utc_iso_ms(decision_time),
-                            "penalty_eur": float(costs.get("wrong_cancel_eur", 25.0)),
-                        }
-                    )
-
-            if truth and truth.is_fraud and truth.attack_id and truth.scenario:
-                handler = self.scenarios.get(truth.scenario)
-                if handler and handler.on_blocked is not None:
-                    handler.on_blocked(truth.attack_id, decision_time)
+                self._open_ticket_if_legit(alert, "legit_payment_cancelled")
+            self._stop_attack(event_id, decision_time)
 
             return {
                 "event_id": event_id,

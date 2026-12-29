@@ -333,7 +333,7 @@ def test_missed_user_alerts_resolve_uncertain_at_timeout(tmp_path):
         seed=7, no_response_probability=1, response_delay_seconds=(2, 2)
     )
     connection = FakeConnection()
-    files, calls, _, _ = live(
+    files, calls, _, simulation = live(
         tmp_path / "out",
         1,
         policy=lambda _: "high",
@@ -348,6 +348,14 @@ def test_missed_user_alerts_resolve_uncertain_at_timeout(tmp_path):
     assert all(row["resolved_by"] == "alert_timeout" for row in alerts)
     assert not any(responder == "user_reply" for _, _, responder, _ in calls)
     assert all(row[3] == "uncertain" and row[4] == "alert_timeout" for row in connection.labels)
+    # every payment is cancelled when its alert expires, and the legitimate ones become tickets
+    assert sorted((row[0], iso_ms(row[1]), row[2], row[3]) for row in connection.rows) == sorted(
+        (row["event_id"], row["expires_at"], "CANCEL", "alert_timeout") for row in alerts
+    )
+    legit = sorted(row["event_id"] for row in alerts if not row["is_fraud"])
+    assert legit and sorted(row[0] for row in connection.support_tickets) == legit
+    assert {row[3] for row in connection.support_tickets} == {"alert_timeout"}
+    assert "alert_timeout/CANCEL=" in simulation.summary()
 
 
 class FakeEngine:
@@ -543,7 +551,7 @@ def test_alert_labels_and_false_cancellation_tickets_are_persisted():
     ]
     assert connection.support_tickets == [
         [
-            "a", "user_a", "card_a", label_time, 25.0,
+            "a", "user_a", "card_a", "legit_payment_cancelled", label_time, 25.0,
             "A legitimate payment was cancelled after an alert reply.", "a",
         ]
     ]

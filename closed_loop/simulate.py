@@ -217,6 +217,9 @@ class LiveSimulation:
             if alert.event_id in self._persisted_alerts or alert.resolved_at is None:
                 continue
             label, source = labels[alert.outcome]
+            if alert.outcome == "uncertain":
+                self._book.time_out(alert.event_id, alert.resolved_at)
+                self._decisions["alert_timeout", "CANCEL"] += 1
             ticket = self._engine.support_ticket_for_alert(alert.event_id)
             self._book.persist_alert_outcome(
                 event_id=alert.event_id,

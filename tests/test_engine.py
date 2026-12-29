@@ -141,6 +141,20 @@ def test_engine_alert_timeout_marks_uncertain(tmp_path: Path) -> None:
   assert (label["label"], label["label_source"]) == ("uncertain", "alert_timeout")
 
 
+def test_timeout_opens_a_ticket_only_for_a_legitimate_payment(tmp_path: Path) -> None:
+    engine = SimulationEngine.from_config(config=_base_config(), output_dir=tmp_path)
+    card = next(iter(engine.cards.values()))
+    for event_id, is_fraud in (("legit", False), ("fraud", True)):
+        engine._truth_by_event_id[event_id] = TruthRecord(event_id=event_id, card_id=card.card_id, is_fraud=is_fraud)
+        engine.apply_decision(event_id, "ALERT_USER", now=engine.clock.now)
+    engine.finalize_alerts()
+    engine.finalize_alerts()
+    assert {alert.outcome for alert in engine.resolved_alerts()} == {"uncertain"}
+    assert [(t["event_id"], t["reason"], t["penalty_eur"]) for t in engine._support_tickets] == [
+        ("legit", "alert_timeout", 25.0)
+    ]
+
+
 def test_wrong_cancel_ticket_is_written_to_files(tmp_path: Path) -> None:
     cfg = _base_config(duration_hours=10 / 3600)
     cfg["transactions"]["rate_multiplier"] = 50000.0
@@ -165,7 +179,7 @@ def test_wrong_cancel_ticket_is_written_to_files(tmp_path: Path) -> None:
     assert (label_row["label"], label_row["label_source"]) == ("fraud", "alert_reply")
 
 
-def test_cancel_at_timeout_does_not_stop_attack(tmp_path: Path) -> None:
+def test_cancel_at_timeout_is_too_late_and_the_timeout_cancels(tmp_path: Path) -> None:
     engine = SimulationEngine.from_config(config=_base_config(), output_dir=tmp_path)
     card = next(iter(engine.cards.values()))
     event_id = "fraud_after_timeout"
@@ -187,7 +201,7 @@ def test_cancel_at_timeout_does_not_stop_attack(tmp_path: Path) -> None:
 
     assert result["status"] == "alert_timed_out"
     assert alert.outcome == "uncertain"
-    assert blocked == []
+    assert blocked == [("attack_1", alert.expires_at)]  # once, by the timeout
 
 def test_engine_reproducible_with_same_seed(tmp_path: Path) -> None:
     cfg = _base_config(duration_hours=5 / 3600)

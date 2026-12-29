@@ -41,9 +41,8 @@ _INSERT_ALERT_LABEL = (
 )
 _INSERT_SUPPORT_TICKET = (
     "INSERT INTO support_tickets (event_id, user_id, card_id, reason, opened_at, penalty_cost, note)"
-    " SELECT %s, %s, %s, 'legit_payment_cancelled', %s, %s, %s"
-    " WHERE NOT EXISTS (SELECT 1 FROM support_tickets"
-    " WHERE event_id = %s AND reason = 'legit_payment_cancelled')"
+    " SELECT %s, %s, %s, %s, %s, %s, %s"
+    " WHERE NOT EXISTS (SELECT 1 FROM support_tickets WHERE event_id = %s)"
 )
 _STORED = (
     "SELECT t.event_id, d.action FROM transactions_raw t LEFT JOIN decisions d"
@@ -206,6 +205,18 @@ class DecisionBook:
                 self._open.discard(event_id)
         return "accepted"
 
+    def time_out(self, event_id: str, at: datetime) -> None:
+        """Store that the alert expired at ``at`` and its payment is cancelled.
+
+        Not through ``submit``: the simulator is already past ``at``, and an answer for a later moment may exist.
+        """
+        with self._lock:
+            self._connection.execute(
+                _INSERT,
+                [event_id, at, "CANCEL", "alert_timeout", None, None, None, "no answer to the alert in time", None],
+            )
+            self._answers[event_id] = "CANCEL"
+
     def persist_alert_outcome(
         self,
         *,
@@ -224,15 +235,18 @@ class DecisionBook:
                 [f"alert_{event_id}", event_id, card_id, label, label_source, label_time],
             )
             if penalty_cost is not None:
+                timed_out = label_source == "alert_timeout"
                 self._connection.execute(
                     _INSERT_SUPPORT_TICKET,
                     [
                         event_id,
                         user_id,
                         card_id,
+                        "alert_timeout" if timed_out else "legit_payment_cancelled",
                         label_time,
                         penalty_cost,
-                        "A legitimate payment was cancelled after an alert reply.",
+                        "A legitimate payment was cancelled after an alert "
+                        + ("timed out." if timed_out else "reply."),
                         event_id,
                     ],
                 )
