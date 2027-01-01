@@ -22,6 +22,7 @@ import csv
 import hashlib
 import json
 import subprocess
+from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
 
@@ -57,15 +58,27 @@ def fit_platt(raw: np.ndarray, y: np.ndarray, w: np.ndarray, iters: int = 50) ->
     """Weighted logistic regression of y on logit(raw): P = sigmoid(a * logit(raw) + b)."""
     x, y, w = _logit(raw), np.asarray(y, dtype=float), np.asarray(w, dtype=float)
     a, b = 1.0, 0.0
+    theta = np.array([a, b], dtype=float)
+
+    def loss(t: np.ndarray) -> float:
+        z = t[0] * x + t[1]
+        return float(np.sum(w * (np.logaddexp(0, z) - y * z)) + 0.5e-3 * ((t[0] - 1) ** 2 + t[1] ** 2))
+
     for _ in range(iters):  # Newton steps with a small ridge for stability
-        p = 1 / (1 + np.exp(-(a * x + b)))
+        a, b = theta
+        p = np.exp(-np.logaddexp(0, -(a * x + b)))
         g = np.array([np.sum(w * (p - y) * x), np.sum(w * (p - y))]) + 1e-3 * np.array([a - 1, b])
         h = w * p * (1 - p)
         H = np.array([[np.sum(h * x * x), np.sum(h * x)], [np.sum(h * x), np.sum(h)]]) + 1e-3 * np.eye(2)
         step = np.linalg.solve(H, g)
-        a, b = a - step[0], b - step[1]
-        if np.max(np.abs(step)) < 1e-8:
+        # A full step can overshoot and diverge when fraud and legit are almost separated: halve it until it helps.
+        size, before = 1.0, loss(theta)
+        while size > 1e-6 and loss(theta - size * step) > before:
+            size /= 2
+        theta = theta - size * step
+        if np.max(np.abs(size * step)) < 1e-8:
             break
+    a, b = theta
     return float(a), float(b)
 
 
@@ -114,14 +127,27 @@ def acceptance(metrics: dict[str, Any], fraud_test: int, gates: dict[str, Any]) 
 def promote(store: Path, version: int, failed_gates: list[str]) -> bool:
     if failed_gates:
         return False
-    (store / "CURRENT").write_text(str(version))
+    new = store / "CURRENT.new"
+    new.write_text(str(version))
+    new.replace(store / "CURRENT")  # in one step: a reader sees the old or the new version, never an empty file
     return True
+
+
+def file_hash(path: str | Path) -> str:
+    """Of the content with LF line ends: git on Windows may check a table out with CRLF."""
+    return hashlib.sha256(Path(path).read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
 
 # -- training ------------------------------------------------------------------
 
 def train(table: str | Path, store: str | Path = REPO / "models", config: dict | None = None,
-          seed: int = 42, truth: str | Path | None = None) -> dict[str, Any]:
+          seed: int = 42, truth: str | Path | None = None,
+          base_tables: Sequence[str | Path] = (), activate: bool = True) -> dict[str, Any]:
+    """Train on ``table``, save the model and, if it passes the gates, make it the current one.
+
+    ``base_tables`` (tables of earlier runs) only add to the training split: early stopping, calibration,
+    thresholds and test use the newest data alone. ``activate=False`` leaves models/CURRENT as it is.
+    """
     cfg_all = config if config is not None else load_yaml(REPO / "config" / "simulator.yaml")
     user = cfg_all.get("model") or {}
     cfg = {**DEFAULTS, **user,
@@ -132,6 +158,7 @@ def train(table: str | Path, store: str | Path = REPO / "models", config: dict |
 
     rows = load_rows(table)
     tr, va, ca, te = chronological_split(rows, tuple(cfg["split"]))
+    tr = [row for base in base_tables for row in load_rows(base)] + tr
     cats = categories(tr)
     X = {k: to_matrix(r, cats) for k, r in (("tr", tr), ("va", va), ("ca", ca), ("te", te))}
     y = {"tr": labels(tr), "va": labels(va), "ca": labels(ca), "te": labels(te)}
@@ -195,7 +222,8 @@ def train(table: str | Path, store: str | Path = REPO / "models", config: dict |
         "costs": {**baseline.DEFAULT_COSTS, **costs},
         "data": {
             "table": Path(table).as_posix(),
-            "sha256": hashlib.sha256(Path(table).read_bytes()).hexdigest(),
+            "sha256": file_hash(table),
+            "base_tables": [{"table": Path(b).as_posix(), "sha256": file_hash(b)} for b in base_tables],
             "rows": {k: len(v) for k, v in (("train", tr), ("validation", va), ("calibration", ca), ("test", te))},
             "fraud_rows": {k: int(y[s].sum()) for k, s in (("train", "tr"), ("validation", "va"),
                                                           ("calibration", "ca"), ("test", "te"))},
@@ -212,7 +240,7 @@ def train(table: str | Path, store: str | Path = REPO / "models", config: dict |
         metrics["test_by_scenario"] = by_scenario(te, s_te, alert_from, gt)
     (out / "meta.json").write_text(json.dumps(meta, indent=2), encoding="utf-8")
 
-    promoted = promote(store, version, failed)
+    promoted = activate and promote(store, version, failed)
     return {"version": version, "promoted": promoted, "failed_gates": failed, "risk_bands": bands,
             "path": out.as_posix(), **metrics}
 

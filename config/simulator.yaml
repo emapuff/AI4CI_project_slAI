@@ -80,6 +80,9 @@ model:
     min_test_fraud_rows: 20
     min_pr_auc_at_target_rate: 0.3
     min_recall_at_fpr: 0.5
+  retraining:                 # T25: a new model replaces the current one only if it is also cheaper
+    split: [0.40, 0.10, 0.20, 0.30]  # of the new run; the older tables are training data too
+    min_confidence: 0.8       # in at least this share of the resamples of the new test period
 
 costs:                        # proposal, to agree with the team
   alert_eur: 1.0              # friction of one confirmation alert

@@ -172,3 +172,13 @@ def test_calibrated_score_matches_the_target_rate():
     s = to_score(raw, platt)
     w = prevalence_weights(y, 0.001)
     assert np.sum(w * s / 100) / np.sum(w) == pytest.approx(0.001, rel=0.25)  # mean score ~ real fraud rate
+
+
+def test_calibration_does_not_diverge_on_almost_separated_scores():
+    rng = np.random.default_rng(0)
+    y = np.r_[np.ones(180, dtype=int), np.zeros(3800, dtype=int)]
+    raw = np.r_[np.full(175, 1 - 1e-6), rng.uniform(1e-6, 1e-4, 5), rng.uniform(1e-6, 2e-6, 3790), rng.uniform(0.5, 0.9, 10)]
+    a, b = fit_platt(raw, y, prevalence_weights(y, 0.001))
+    assert np.isfinite([a, b]).all() and 0 < a < 10
+    fraud, legit = to_score(np.array([1 - 1e-6, 1e-6]), (a, b))
+    assert fraud > 50 and legit < 1
